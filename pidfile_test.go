@@ -9,11 +9,12 @@ import (
 )
 
 func TestResolveStatePathsEnv(t *testing.T) {
-	t.Setenv("SOCKET2HOOK_STATE_DIR", "/tmp/s2h-state-test")
+	stateDir := filepath.Join(os.TempDir(), "s2h-state-test")
+	t.Setenv("SOCKET2HOOK_STATE_DIR", stateDir)
 	t.Setenv("SOCKET2HOOK_PIDFILE", "")
 	t.Setenv("SOCKET2HOOK_LOGFILE", "")
 	p := resolveStatePaths("", "")
-	if p.Pidfile != "/tmp/s2h-state-test/socket2hook.pid" || p.Logfile != "/tmp/s2h-state-test/socket2hook.log" {
+	if p.Pidfile != filepath.Join(stateDir, "socket2hook.pid") || p.Logfile != filepath.Join(stateDir, "socket2hook.log") {
 		t.Errorf("默认路径错误: %+v", p)
 	}
 	p = resolveStatePaths("/custom/p.pid", "/custom/l.log")

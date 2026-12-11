@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -93,10 +94,12 @@ func TestLoadAndWriteConfigFile(t *testing.T) {
 	if err := writeConfigFile(path, apps, defaultOptions); err != nil {
 		t.Fatal(err)
 	}
-	if st, err := os.Stat(path); err != nil {
-		t.Fatal(err)
-	} else if st.Mode().Perm() != 0o600 {
-		t.Errorf("配置文件权限应为 0600，实际 %o", st.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		if st, err := os.Stat(path); err != nil {
+			t.Fatal(err)
+		} else if st.Mode().Perm() != 0o600 {
+			t.Errorf("配置文件权限应为 0600，实际 %o（Windows 无 POSIX 权限位）", st.Mode().Perm())
+		}
 	}
 	loaded, _, err := loadConfigFile(path)
 	if err != nil {

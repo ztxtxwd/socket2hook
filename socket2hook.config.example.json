@@ -1,0 +1,9 @@
+{
+  "apps": [
+    {
+      "app_id": "cli_0123456789abcdef",
+      "app_secret": "在飞书开发者后台「凭证与基础信息」中获取",
+      "target_url": "http://127.0.0.1:8080/feishu/webhook"
+    }
+  ]
+}

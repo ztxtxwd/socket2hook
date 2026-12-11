@@ -1,0 +1,109 @@
+package main
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+// 守护进程生命周期集成测试：构建真实二进制，
+// 用本地伪造的发现端点服务让子进程保持重连中（可确定性存活），
+// 验证 start --daemon → status → 编辑配置热重载 → stop 的完整链路。
+func TestDaemonLifecycle(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("守护进程模式仅 Unix（Windows 用 GUI 或前台模式常驻）")
+	}
+	if testing.Short() {
+		t.Skip("short 模式跳过")
+	}
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("无 go 工具链")
+	}
+
+	tmp := t.TempDir()
+	bin := filepath.Join(tmp, "relay-daemon")
+	build := exec.Command(goBin, "build", "-o", bin, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("构建失败: %v\n%s", err, out)
+	}
+
+	discovery := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		// internal_error：可重试，子进程会持续重连而保持存活
+		_, _ = w.Write([]byte(`{"code":1000040343,"msg":"internal error"}`))
+	}))
+	defer discovery.Close()
+
+	configPath := filepath.Join(tmp, "socket2hook.config.json")
+	writeCfg := func(second bool) {
+		apps := `{"app_id":"cli_0123456789abcdef","app_secret":"testsecret","target_url":"http://127.0.0.1:9/hook"}`
+		if second {
+			apps += `,{"app_id":"cli_fedcba9876543210","app_secret":"testsecret2","target_url":"http://127.0.0.1:10/hook"}`
+		}
+		content := `{"apps":[` + apps + `]}`
+		if err := os.WriteFile(configPath, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeCfg(false)
+
+	pidfile := filepath.Join(tmp, "state", "socket2hook.pid")
+	logfile := filepath.Join(tmp, "state", "socket2hook.log")
+
+	run := func(args ...string) (string, int) {
+		cmd := exec.Command(bin, args...)
+		cmd.Env = append(os.Environ(), "SOCKET2HOOK_FEISHU_ENDPOINT="+discovery.URL)
+		out, err := cmd.CombinedOutput()
+		code := 0
+		if err != nil {
+			if ee, ok := err.(*exec.ExitError); ok {
+				code = ee.ExitCode()
+			} else {
+				t.Fatalf("执行 %v 失败: %v\n%s", args, err, out)
+			}
+		}
+		return string(out), code
+	}
+
+	out, code := run("start", "--daemon", "--config", configPath, "--pidfile", pidfile, "--logfile", logfile)
+	if code != 0 || !strings.Contains(out, "已在后台启动") {
+		t.Fatalf("daemon 启动失败 code=%d out=%s", code, out)
+	}
+	// 无论测试如何收尾都要停掉子进程
+	defer func() { _, _ = run("stop", "--pidfile", pidfile, "--logfile", logfile) }()
+
+	waitFor(t, "status 显示运行中", func() bool {
+		o, c := run("status", "--pidfile", pidfile, "--logfile", logfile)
+		return c == 0 && strings.Contains(o, "运行中")
+	})
+
+	// 热重载：编辑配置文件新增第二个应用，日志应出现同步记录且进程不重启（pid 不变）
+	pidBefore, _, _ := readPidfile(pidfile)
+	writeCfg(true)
+	waitFor(t, "日志出现新增应用同步记录", func() bool {
+		data, err := os.ReadFile(logfile)
+		return err == nil && strings.Contains(string(data), "新增")
+	})
+	pidAfter, _, _ := readPidfile(pidfile)
+	if pidBefore != pidAfter {
+		t.Errorf("热重载不应重启进程: pid %d -> %d", pidBefore, pidAfter)
+	}
+
+	out, code = run("stop", "--pidfile", pidfile, "--logfile", logfile)
+	if code != 0 {
+		t.Fatalf("stop 失败 code=%d out=%s", code, out)
+	}
+	waitFor(t, "status 显示未运行", func() bool {
+		_, c := run("status", "--pidfile", pidfile, "--logfile", logfile)
+		return c == 1
+	})
+	if pidAlive(pidAfter) {
+		t.Errorf("stop 后进程 %d 仍存活", pidAfter)
+	}
+}

@@ -178,9 +178,9 @@ func TestHandleControlPongUpdatesConfig(t *testing.T) {
 	}
 }
 
-// 首次重连只做 ReconnectNonce 以内的抖动，之后按 ReconnectInterval 退避，
-// 与官方 SDK 一致；否则短暂断网也要等满两分钟才能恢复。
-func TestNextReconnectDelayFirstAttemptUsesNonce(t *testing.T) {
+// 首次重连只做极短抖动立即进行，之后按 ReconnectInterval 退避；
+// 否则短暂断网也要等几十秒才能恢复。
+func TestNextReconnectDelayFirstAttemptIsFast(t *testing.T) {
 	r := newTestRelay("http://127.0.0.1:1")
 	r.mu.Lock()
 	r.wsCfg = wsConfigState{
@@ -193,8 +193,8 @@ func TestNextReconnectDelayFirstAttemptUsesNonce(t *testing.T) {
 	r.mu.Unlock()
 
 	attempts := 0
-	if d := r.nextReconnectDelay(&attempts); d < 0 || d > maxReconnectNonce {
-		t.Fatalf("首次重连应只等待 0..%v 抖动，实际 %v", maxReconnectNonce, d)
+	if d := r.nextReconnectDelay(&attempts); d < 0 || d > firstReconnectJitter {
+		t.Fatalf("首次重连应只等待 0..%v 抖动，实际 %v", firstReconnectJitter, d)
 	}
 	if d := r.nextReconnectDelay(&attempts); d < 120*time.Second || d > 120*time.Second+maxReconnectNonce {
 		t.Fatalf("后续重连应按 ReconnectInterval 退避，实际 %v", d)
@@ -262,9 +262,13 @@ func TestServeConnTimesOutHalfOpenConnection(t *testing.T) {
 	}
 	defer conn.Close()
 
+	oldPongTimeout := pongTimeout
+	pongTimeout = time.Second
+	defer func() { pongTimeout = oldPongTimeout }()
+
 	r := newTestRelay("http://127.0.0.1:1")
 	r.mu.Lock()
-	r.wsCfg.pingInterval = time.Second // 读取期限 = 2*1s+5s
+	r.wsCfg.pingInterval = time.Second // 读取期限 = 1s + 1s
 	r.mu.Unlock()
 
 	done := make(chan error, 1)
@@ -275,7 +279,7 @@ func TestServeConnTimesOutHalfOpenConnection(t *testing.T) {
 		if err == nil {
 			t.Fatal("半开连接应以读取超时错误退出")
 		}
-	case <-time.After(12 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("半开连接未在读取期限后退出（ReadMessage 永久阻塞）")
 	}
 }

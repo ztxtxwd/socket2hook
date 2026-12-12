@@ -25,13 +25,13 @@ import (
 //  3. 数据帧按 message_id 分片重组为完整事件后转发到 target_url，并回 ack 帧：
 //     成功回 code=200（卡片等需要回包的事件把目标响应体 base64 后放进 data），
 //     转发失败回 code=500，飞书将择时重投递；
-//  4. 断线后首次重连只等 ReconnectNonce 以内的随机抖动，之后按 ReconnectInterval
-//     退避（与官方 SDK 一致）；服务端下发的 ReconnectCount 只作提示，不作为终止条件，
+//  4. 断线后首次重连只做 2 秒以内的抖动并立即重连，之后按 ReconnectInterval
+//     退避；服务端下发的 ReconnectCount 只作提示，不作为终止条件，
 //     避免一次网络抖动把长连接永久停在“重连中”。
-//  5. 活性检测：连接建立后立即发首个 ping，此后按 PingInterval 发送；每读到一帧
-//     就把读取期限续到 2*PingInterval+5s，超过期限没有任何入站数据即判定连接已死
-//     （断网/休眠/切换 Wi-Fi 造成的半开连接由此自愈）。ping 写失败会主动关闭连接，
-//     让读循环退出而不是永远挂住。
+//  5. 活性检测：连接建立后立即发首个 ping，此后按 min(服务端 PingInterval, 20s)
+//     发送；每读到一帧就把读取期限续到一个 ping 周期 + 10s，超过期限没有任何
+//     入站数据即判定连接已死（断网/休眠/切换 Wi-Fi 造成的半开连接由此自愈）。
+//     ping 写失败会主动关闭连接，让读循环退出而不是永远挂住。
 //
 // 鉴权类错误（如 endpoint 返回非可重试错误码）为终止错误，不再重试。
 // endpoint 发现页的错误码中仅 1（system_busy）与 1000040343（internal_error）可重试，
@@ -47,14 +47,24 @@ const (
 	// writeTimeout 单次 WebSocket 写（ping/ack）的期限：连接已死但内核缓冲
 	// 仍可写时，WriteMessage 可能长期阻塞。
 	writeTimeout = 10 * time.Second
-	// readTimeoutGrace 在 2*PingInterval 之外额外放宽的读取期限。
-	readTimeoutGrace = 5 * time.Second
+	// maxPingInterval 客户端实际发送 ping 间隔的上限。服务端默认下发 120 秒，
+	// 但断网后要等一整个心跳周期才能发现连接已死；压到 20 秒可把发现时间
+	// 控制在 30 秒左右，帧本身很小，开销可忽略。
+	maxPingInterval = 20 * time.Second
+	// firstReconnectJitter 断线后首次重连的最大随机抖动。官方 SDK 用
+	// ReconnectNonce（默认 30 秒）错开多实例重连；桌面端只有一个实例，
+	// 立即重试收益更大，因此只留 2 秒避免惊群。
+	firstReconnectJitter = 2 * time.Second
 	// maxReconnectInterval 重试间隔上限：服务端若下发异常大的值，桌面端会
 	// 长时间停在“重连中”，这里做个兜底（官方默认 120 秒）。
 	maxReconnectInterval = 2 * time.Minute
-	// maxReconnectNonce 首次重连抖动上限（官方默认 30 秒）。
+	// maxReconnectNonce 后续重试抖动上限（官方默认 30 秒）。
 	maxReconnectNonce = 30 * time.Second
 )
+
+// pongTimeout 每次 ping 之后允许的静默时长：读取期限 = 有效 ping 间隔 + 此值。
+// 用变量形式便于测试缩短等待。
+var pongTimeout = 10 * time.Second
 
 type relayStats struct {
 	State           string    `json:"state"`
@@ -412,10 +422,10 @@ func (r *relay) run(ctx context.Context) {
 
 // nextReconnectDelay 计算下一次重连前的等待时长。
 //
-// 与飞书官方 SDK 一致：断线后的首次尝试只等待 ReconnectNonce 以内的随机抖动，
-// 之后每次失败按 ReconnectInterval 退避。ReconnectCount 只作为日志提示，不作为
-// 终止条件——桌面客户端必须能从断网、休眠等临时故障中自愈，否则一次网络抖动
-// 就可能让长连接永久停在“重连中”，只能人工重启。
+// 断线后的首次尝试只做 2 秒以内的随机抖动并立即重连，之后每次失败按
+// ReconnectInterval 退避（服务端 ReconnectNonce 作为后续抖动上限）。
+// ReconnectCount 只作为日志提示，不作为终止条件——桌面客户端必须能从断网、
+// 休眠等临时故障中自愈，否则一次网络抖动就可能让长连接永久停在“重连中”。
 func (r *relay) nextReconnectDelay(attempts *int) time.Duration {
 	*attempts++
 	r.mu.Lock()
@@ -436,8 +446,8 @@ func (r *relay) nextReconnectDelay(attempts *int) time.Duration {
 	}
 
 	if *attempts == 1 {
-		// 首次重连只做抖动，不等满 ReconnectInterval，让短暂断网能快速恢复。
-		return jitterDuration(nonce)
+		// 首次重连立即进行（只留极短抖动），让网络恢复后一两秒内就能连回。
+		return jitterDuration(firstReconnectJitter)
 	}
 
 	if cfg.reconnectCount > 0 && *attempts == cfg.reconnectCount+1 {
@@ -501,14 +511,28 @@ func (r *relay) serveConn(ctx context.Context, conn *websocket.Conn, serviceID i
 	}
 }
 
-func (r *relay) readTimeout() time.Duration {
+// effectivePingInterval 返回实际使用的 ping 间隔：尊重服务端配置，
+// 但不超过 maxPingInterval，以便断网后尽快发现连接已死。
+func (r *relay) effectivePingInterval() time.Duration {
 	r.mu.Lock()
 	interval := r.wsCfg.pingInterval
 	r.mu.Unlock()
 	if interval <= 0 {
 		interval = 120 * time.Second
 	}
-	return 2*interval + readTimeoutGrace
+	if interval > maxPingInterval {
+		interval = maxPingInterval
+	}
+	if interval < time.Second {
+		interval = time.Second
+	}
+	return interval
+}
+
+// readTimeout 是两次入站数据之间允许的最长静默：一个 ping 周期再加
+// pongTimeout。健康连接上服务端会回应每个 ping，因此超过它即判定连接已死。
+func (r *relay) readTimeout() time.Duration {
+	return r.effectivePingInterval() + pongTimeout
 }
 
 // pingLoop 在连接建立后立即发送首个 ping（与官方 SDK 一致），之后按
@@ -535,13 +559,7 @@ func (r *relay) pingLoop(ctx context.Context, done <-chan struct{}, conn *websoc
 			_ = conn.Close()
 			return
 		}
-		r.mu.Lock()
-		interval := r.wsCfg.pingInterval
-		r.mu.Unlock()
-		if interval <= 0 {
-			interval = 120 * time.Second
-		}
-		timer.Reset(interval)
+		timer.Reset(r.effectivePingInterval())
 	}
 }
 

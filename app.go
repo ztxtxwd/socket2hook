@@ -49,6 +49,9 @@ type guiApp struct {
 	stopStatus func()
 	logFile    *os.File
 	tickerOnce sync.Once
+	// quitting 在真正退出（托盘菜单、Cmd+Q、系统会话结束）期间为 true：
+	// 窗口 OnClose 据此放行，否则 PreventDefault 会把整个退出流程取消。
+	quitting bool
 
 	appsSig    *ui.Signal[[]appSnapshot]
 	selectedID *ui.Signal[string]
@@ -479,6 +482,11 @@ func (g *guiApp) openWindow() {
 	})
 	g.win = win
 	win.OnClose(func(e *mygo.CloseEvent) {
+		// 真正退出时（托盘「退出」、Cmd+Q、系统注销/关机）必须放行，
+		// 否则 PreventDefault 会取消 App.Quit() 的整个退出流程。
+		if g.quitting {
+			return
+		}
 		e.PreventDefault()
 		win.Hide()
 	})
@@ -583,6 +591,9 @@ func runGUI() int {
 			g.showMain()
 		}
 	})
+	// 退出流程一开始就置位，窗口 OnClose 才会放行；若退出被别处取消则复位。
+	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) { g.quitting = true })
+	mygo.App.OnQuitCanceled(func() { g.quitting = false })
 	mygo.App.OnQuit(func() {
 		if g.stopWatch != nil {
 			g.stopWatch()

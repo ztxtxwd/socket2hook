@@ -15,6 +15,14 @@
 ; __FILEDIR__ 在 !include 时把这里固定下来，才能把 path.ps1 打进包里。
 !define S2H_INCLUDE_DIR "${__FILEDIR__}"
 
+; Windows 版 makensis 的 File 只把反斜杠当路径分隔符（get_dir_name 用
+; PLATFORM_PATH_SEPARATOR_STR），Linux/macOS 版只认斜杠：按编译器平台取。
+!ifdef NSIS_WIN32_MAKENSIS
+!define S2H_PATH_SEP "\"
+!else
+!define S2H_PATH_SEP "/"
+!endif
+
 !macro customInstall
   IfFileExists "$INSTDIR\bin\socket2hook.exe" 0 s2h_no_cli
   !insertmacro S2H_EXTRACT_PATH_SCRIPT
@@ -38,7 +46,7 @@
 !macro S2H_EXTRACT_PATH_SCRIPT
   InitPluginsDir
   SetOutPath "$PLUGINSDIR"
-  File "/oname=socket2hook-path.ps1" "${S2H_INCLUDE_DIR}/path.ps1"
+  File "/oname=socket2hook-path.ps1" "${S2H_INCLUDE_DIR}${S2H_PATH_SEP}path.ps1"
 !macroend
 
 ; 运行 path.ps1（action 为 add 或 remove），然后通知 Explorer 环境已变化。

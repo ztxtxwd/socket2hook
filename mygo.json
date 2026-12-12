@@ -1,7 +1,7 @@
 {
   "name": "socket2hook",
   "identifier": "io.socket2hook.app",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "out": "build",
   "ios": { "minimumSystemVersion": "17.0" },
   "android": { "minSdk": 26 },

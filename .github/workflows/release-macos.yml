@@ -32,8 +32,11 @@ jobs:
 
       # darwin/universal：一个通用二进制同时覆盖 Apple Silicon 与 Intel；
       # 在 macOS runner 上还会生成 socket2hook-<version>.dmg（签名/镜像需要 macOS 主机）。
+      # MYGO_LDFLAGS 把 mygo.json 的版本注入 main.appVersion，`version` 命令才不是 dev。
       - name: Build macOS app (MyGo)
-        run: go tool mygo build -platform darwin/universal
+        run: |
+          version=$(grep -m1 '"version"' mygo.json | sed 's/.*"version": *"\([^"]*\)".*/\1/')
+          MYGO_LDFLAGS="-X main.appVersion=$version" go tool mygo build -platform darwin/universal
 
       - name: List build output
         run: ls -laR build

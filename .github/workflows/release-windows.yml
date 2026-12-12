@@ -30,9 +30,22 @@ jobs:
       - name: Vet
         run: go vet ./...
 
+      # 命令行版：MyGo 会把 resources/windows-amd64 下的文件装进 $INSTDIR，
+      # installer.nsh 再把 bin 加入用户 PATH。这里不加 -H=windowsgui，
+      # 保持控制台子系统，cmd/PowerShell 里的输出、交互和退出码才正常。
+      # 两个构建都从 mygo.json 取版本，注入 main.appVersion，`version` 命令才不是 dev。
+      - name: Build Windows CLI (console)
+        shell: bash
+        run: |
+          version=$(grep -m1 '"version"' mygo.json | sed 's/.*"version": *"\([^"]*\)".*/\1/')
+          mkdir -p resources/windows-amd64/bin
+          go build -trimpath -tags cli -ldflags "-s -w -X main.appVersion=$version" -o "resources/windows-amd64/bin/socket2hook.exe" .
+
       - name: Build Windows app (MyGo)
         shell: bash
-        run: go tool mygo build -platform windows/amd64
+        run: |
+          version=$(grep -m1 '"version"' mygo.json | sed 's/.*"version": *"\([^"]*\)".*/\1/')
+          MYGO_LDFLAGS="-X main.appVersion=$version" go tool mygo build -platform windows/amd64
 
       - name: List build output
         shell: bash

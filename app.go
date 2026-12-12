@@ -1,3 +1,9 @@
+//go:build !cli
+
+// 桌面客户端。`-tags cli` 构建命令行版时排除本文件（见 gui_cli.go），
+// 这样 Windows 安装包里的 bin\socket2hook.exe 是控制台程序，
+// 在 cmd/PowerShell 里能正常输出、交互并返回退出码。
+
 package main
 
 import (
@@ -60,21 +66,6 @@ func stateColor(state string) s.Color {
 		return s.RGBA(220, 38, 38, 1)
 	default:
 		return s.Palette.TextMuted
-	}
-}
-
-func stateLabel(state string) string {
-	switch state {
-	case relayStateConnected:
-		return "已连接"
-	case relayStateConnecting:
-		return "连接中"
-	case relayStateReconnecting:
-		return "重连中"
-	case relayStateFailed:
-		return "已终止"
-	default:
-		return "已停止"
 	}
 }
 

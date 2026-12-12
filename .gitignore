@@ -4,6 +4,9 @@
 /.mygo/
 dist/
 
+# 发版流程生成的命令行版（由 go build -tags cli 产出后打进 Windows 安装包）
+/resources/windows-amd64/bin/*.exe
+
 # 本地配置（含 app_secret，请勿提交）
 /socket2hook.config.json
 *.pid

@@ -4,7 +4,7 @@
 
 飞书 WebSocket 长连接 → Webhook 中继：通过与飞书建立长连接，把收到的事件**原封不动**地转发到每个应用配置的 `target_url`，从而让内网（无公网地址）的服务也能像处理 Webhook 一样处理飞书事件。
 
-- **单个二进制**：Go + [MyGo](https://mygo.run) 构建的原生桌面客户端，Linux 发行包约 12.9 MB，无额外运行时依赖、无 cgo。
+- **单个程序**：Go + [MyGo](https://mygo.run) 构建的原生桌面客户端，Linux 发行包约 12.9 MB，无额外运行时依赖、无 cgo；Windows 安装包另带一个同源的控制台版供终端 CLI 使用（见「在 Windows 上使用 CLI」）。
 - **桌面常驻**：图形界面管理应用（增删改、状态、日志），关闭窗口后退到系统托盘继续中继，可设置开机自动启动。
 - **无界面常驻**：同一二进制也支持 `start --daemon` 后台守护进程与 systemd 托管，适合服务器。
 - **完整 CLI**：不管运行的是桌面客户端还是无界面守护进程，都能在终端里增删改应用、看实时状态、重启单个连接、管配置——与界面共用同一份配置文件，秒级热生效。
@@ -27,7 +27,10 @@ go tool mygo dev
 # 打包发布产物（当前平台的可执行文件 + deb/rpm/tar.gz 等）
 go tool mygo build -platform linux/amd64   # 64 位 Linux
 go tool mygo build -platform darwin/universal  # macOS 通用二进制（Apple Silicon + Intel，生成 .dmg）
-go tool mygo build -platform windows/amd64 # Windows 安装包
+
+# Windows 安装包：先构建控制台版命令行程序（安装时放进 bin\ 并加入 PATH）
+go build -trimpath -tags cli -ldflags "-s -w" -o resources/windows-amd64/bin/socket2hook.exe .
+go tool mygo build -platform windows/amd64
 
 # 或者不用 MyGo 打包链、只要一个裸二进制：
 go build -trimpath -ldflags "-s -w" -o socket2hook .
@@ -125,6 +128,22 @@ X-Socket2Hook-App-Id: cli_0123456789abcdef
 运行中实例（桌面客户端、后台守护进程或前台 `start`）都会自动监视并秒级热重载，
 输出会注明本次修改是否会对运行实例生效。退出码：`0` 成功、`1` 运行/配置错误、`2` 用法错误，
 需要脚本编排时可用 `--json`（`status`/`apps`/`config` 主要命令均支持）。
+
+### 在 Windows 上使用 CLI
+
+Windows 安装程序会安装桌面程序 `socket2hook.exe`（窗口与托盘）和控制台版
+`bin\socket2hook.exe`（同一个 CLI，供终端使用），并把 `bin` 目录加入**当前用户**的
+`PATH`；卸载时只移除安装程序添加的那一条。安装后**新开**的 cmd / PowerShell / Windows Terminal
+即可直接运行 `socket2hook status`；安装前已打开的终端需要重开才能读到新的 `PATH`。
+从源码打包时也要先执行上面「安装」一节的 `go build -tags cli ...`，否则安装包只有桌面程序，
+安装程序不会修改 `PATH`。
+
+macOS 的 `.dmg` 只有 `.app`，不会修改 `PATH`；需要在终端使用 CLI 时，可把包内二进制链到
+`/usr/local/bin`（桌面版与 CLI 是同一个二进制）：
+
+```sh
+sudo ln -sf "/Applications/socket2hook.app/Contents/MacOS/socket2hook" /usr/local/bin/socket2hook
+```
 
 ### 服务生命周期
 

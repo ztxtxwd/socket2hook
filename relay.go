@@ -25,9 +25,15 @@ import (
 //  3. 数据帧按 message_id 分片重组为完整事件后转发到 target_url，并回 ack 帧：
 //     成功回 code=200（卡片等需要回包的事件把目标响应体 base64 后放进 data），
 //     转发失败回 code=500，飞书将择时重投递；
-//  4. 断线后按服务端下发的 ReconnectCount/Interval/Nonce 重连；
-//     鉴权类错误（如 code=514）为终止错误，不再重试。
+//  4. 断线后首次重连只等 ReconnectNonce 以内的随机抖动，之后按 ReconnectInterval
+//     退避（与官方 SDK 一致）；服务端下发的 ReconnectCount 只作提示，不作为终止条件，
+//     避免一次网络抖动把长连接永久停在“重连中”。
+//  5. 活性检测：连接建立后立即发首个 ping，此后按 PingInterval 发送；每读到一帧
+//     就把读取期限续到 2*PingInterval+5s，超过期限没有任何入站数据即判定连接已死
+//     （断网/休眠/切换 Wi-Fi 造成的半开连接由此自愈）。ping 写失败会主动关闭连接，
+//     让读循环退出而不是永远挂住。
 //
+// 鉴权类错误（如 endpoint 返回非可重试错误码）为终止错误，不再重试。
 // endpoint 发现页的错误码中仅 1（system_busy）与 1000040343（internal_error）可重试，
 // 与官方 SDK 的处理一致。
 
@@ -36,6 +42,19 @@ const relayStateConnected = "connected"
 const relayStateReconnecting = "reconnecting"
 const relayStateFailed = "failed"
 const relayStateStopped = "stopped"
+
+const (
+	// writeTimeout 单次 WebSocket 写（ping/ack）的期限：连接已死但内核缓冲
+	// 仍可写时，WriteMessage 可能长期阻塞。
+	writeTimeout = 10 * time.Second
+	// readTimeoutGrace 在 2*PingInterval 之外额外放宽的读取期限。
+	readTimeoutGrace = 5 * time.Second
+	// maxReconnectInterval 重试间隔上限：服务端若下发异常大的值，桌面端会
+	// 长时间停在“重连中”，这里做个兜底（官方默认 120 秒）。
+	maxReconnectInterval = 2 * time.Minute
+	// maxReconnectNonce 首次重连抖动上限（官方默认 30 秒）。
+	maxReconnectNonce = 30 * time.Second
+)
 
 type relayStats struct {
 	State           string    `json:"state"`
@@ -96,7 +115,8 @@ type relay struct {
 	discoverClient *http.Client
 	dialer         *websocket.Dialer
 
-	// onFatal 在连接终止（鉴权失败或重连次数耗尽）时调用一次。
+	// onFatal 在连接因鉴权等不可恢复错误而终止时调用一次。
+	// 网络抖动、服务端临时故障一律无限重试，不会触发它。
 	onFatal func(appID string, err error)
 
 	// 注入点（测试用）
@@ -189,6 +209,13 @@ func (r *relay) Stats() relayStats {
 func (r *relay) setState(state string) {
 	r.mu.Lock()
 	r.stats.State = state
+	r.mu.Unlock()
+}
+
+// setLastError 记录最近一次连接/转发错误，界面「最近错误」据此展示。
+func (r *relay) setLastError(msg string) {
+	r.mu.Lock()
+	r.stats.LastError = msg
 	r.mu.Unlock()
 }
 
@@ -314,12 +341,8 @@ func (r *relay) run(ctx context.Context) {
 				return
 			}
 			r.log.Warn(derr.err.Error())
-			delay, exhausted := r.nextReconnectDelay(&reconnectAttempts)
-			if exhausted {
-				r.markFatal(fmt.Errorf("WebSocket 重连次数已用尽"))
-				return
-			}
-			if sleepErr := sleepContext(ctx, delay); sleepErr != nil {
+			r.setLastError(derr.err.Error())
+			if sleepErr := sleepContext(ctx, r.nextReconnectDelay(&reconnectAttempts)); sleepErr != nil {
 				r.setState(relayStateStopped)
 				return
 			}
@@ -334,13 +357,10 @@ func (r *relay) run(ctx context.Context) {
 				r.setState(relayStateStopped)
 				return
 			}
-			r.log.Warn(fmt.Sprintf("WebSocket 连接失败: %v", err))
-			delay, exhausted := r.nextReconnectDelay(&reconnectAttempts)
-			if exhausted {
-				r.markFatal(fmt.Errorf("WebSocket 重连次数已用尽"))
-				return
-			}
-			if sleepErr := sleepContext(ctx, delay); sleepErr != nil {
+			msg := fmt.Sprintf("WebSocket 连接失败: %v", err)
+			r.log.Warn(msg)
+			r.setLastError(msg)
+			if sleepErr := sleepContext(ctx, r.nextReconnectDelay(&reconnectAttempts)); sleepErr != nil {
 				r.setState(relayStateStopped)
 				return
 			}
@@ -361,7 +381,7 @@ func (r *relay) run(ctx context.Context) {
 		everConnected = true
 		reconnectAttempts = 0
 
-		r.serveConn(ctx, conn, res.serviceID)
+		readErr := r.serveConn(ctx, conn, res.serviceID)
 
 		r.mu.Lock()
 		if r.conn == conn {
@@ -374,56 +394,96 @@ func (r *relay) run(ctx context.Context) {
 			r.setState(relayStateStopped)
 			return
 		}
-		r.log.Warn("WebSocket 连接断开，正在重连…")
-		delay, exhausted := r.nextReconnectDelay(&reconnectAttempts)
-		if exhausted {
-			r.markFatal(fmt.Errorf("WebSocket 重连次数已用尽"))
-			return
+		// 先切到“重连中”再等待退避，避免退避期间界面仍显示“已连接”。
+		r.setState(relayStateReconnecting)
+		if readErr != nil {
+			msg := "WebSocket 连接断开: " + readErr.Error()
+			r.log.Warn(msg + "，正在重连…")
+			r.setLastError(msg)
+		} else {
+			r.log.Warn("WebSocket 连接断开，正在重连…")
 		}
-		if sleepErr := sleepContext(ctx, delay); sleepErr != nil {
+		if sleepErr := sleepContext(ctx, r.nextReconnectDelay(&reconnectAttempts)); sleepErr != nil {
 			r.setState(relayStateStopped)
 			return
 		}
 	}
 }
 
-// nextReconnectDelay 计算下一次重连的等待时长；服务端下发过参数后按其配置，
-// 否则用较短的初始退避。超过 ReconnectCount（含）时报告 exhausted。
-func (r *relay) nextReconnectDelay(attempts *int) (time.Duration, bool) {
+// nextReconnectDelay 计算下一次重连前的等待时长。
+//
+// 与飞书官方 SDK 一致：断线后的首次尝试只等待 ReconnectNonce 以内的随机抖动，
+// 之后每次失败按 ReconnectInterval 退避。ReconnectCount 只作为日志提示，不作为
+// 终止条件——桌面客户端必须能从断网、休眠等临时故障中自愈，否则一次网络抖动
+// 就可能让长连接永久停在“重连中”，只能人工重启。
+func (r *relay) nextReconnectDelay(attempts *int) time.Duration {
 	*attempts++
 	r.mu.Lock()
 	cfg := r.wsCfg
 	r.mu.Unlock()
 
-	var base, nonce time.Duration
-	if cfg.serverSeen {
-		if cfg.reconnectCount >= 0 && *attempts > cfg.reconnectCount {
-			return 0, true
-		}
-		base = cfg.reconnectInterval
-		nonce = cfg.reconnectNonce
-	} else {
-		base = 2 * time.Second
-		nonce = time.Second
+	if !cfg.serverSeen {
+		// 尚未成功拉取过服务端配置（常见于开机后网络还没就绪）：快速重试。
+		return 2*time.Second + jitterDuration(time.Second)
+	}
+
+	nonce := cfg.reconnectNonce
+	if nonce < 0 {
+		nonce = 0
+	}
+	if nonce > maxReconnectNonce {
+		nonce = maxReconnectNonce
+	}
+
+	if *attempts == 1 {
+		// 首次重连只做抖动，不等满 ReconnectInterval，让短暂断网能快速恢复。
+		return jitterDuration(nonce)
+	}
+
+	if cfg.reconnectCount > 0 && *attempts == cfg.reconnectCount+1 {
+		r.log.Warn(fmt.Sprintf("已达服务端建议的重连次数 (%d)，继续重试（不做永久终止）…", cfg.reconnectCount))
+	}
+
+	base := cfg.reconnectInterval
+	if base <= 0 {
+		base = 2 * time.Minute
+	}
+	if base > maxReconnectInterval {
+		base = maxReconnectInterval
 	}
 	if base < time.Second {
 		base = time.Second
 	}
-	jitter := time.Duration(rand.Float64() * float64(nonce))
-	return base + jitter, false
+	return base + jitterDuration(nonce)
 }
 
-func (r *relay) serveConn(ctx context.Context, conn *websocket.Conn, serviceID int64) {
+func jitterDuration(max time.Duration) time.Duration {
+	if max <= 0 {
+		return 0
+	}
+	return time.Duration(rand.Float64() * float64(max))
+}
+
+// serveConn 读取并处理帧，直到连接断开或读取超时。
+// 返回 nil 表示调用方取消；否则返回导致退出的错误。
+func (r *relay) serveConn(ctx context.Context, conn *websocket.Conn, serviceID int64) error {
 	done := make(chan struct{})
 	defer close(done)
 
-	go r.pingLoop(ctx, done, serviceID)
+	go r.pingLoop(ctx, done, conn, serviceID)
 
 	conn.SetReadLimit(16 << 20)
 	for {
+		// 断网、休眠或切换 Wi-Fi 后 TCP 可能处于半开状态，ReadMessage 不会
+		// 返回任何错误。读取期限保证连接在 2*PingInterval+5s 内没有任何
+		// 入站帧（包括 pong）时被判死并进入重连。
+		_ = conn.SetReadDeadline(time.Now().Add(r.readTimeout()))
 		_, msg, err := conn.ReadMessage()
 		if err != nil {
-			return
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
 		}
 		f, derr := decodeFrame(msg)
 		if derr != nil {
@@ -435,35 +495,53 @@ func (r *relay) serveConn(ctx context.Context, conn *websocket.Conn, serviceID i
 			r.handleControl(f)
 		case frameMethodData:
 			if payload := r.mergeFragments(f); payload != nil {
-				go r.processEvent(ctx, f, payload)
+				go r.processEvent(ctx, conn, f, payload)
 			}
 		}
 	}
 }
 
-func (r *relay) pingLoop(ctx context.Context, done <-chan struct{}, serviceID int64) {
+func (r *relay) readTimeout() time.Duration {
+	r.mu.Lock()
+	interval := r.wsCfg.pingInterval
+	r.mu.Unlock()
+	if interval <= 0 {
+		interval = 120 * time.Second
+	}
+	return 2*interval + readTimeoutGrace
+}
+
+// pingLoop 在连接建立后立即发送首个 ping（与官方 SDK 一致），之后按
+// 服务端下发的 PingInterval 周期发送。写失败说明连接已不可用，主动关闭
+// 连接让读循环退出并进入重连——只退出本循环的话，读循环会永远挂在
+// 半开连接上，界面也会一直显示“已连接”。
+func (r *relay) pingLoop(ctx context.Context, done <-chan struct{}, conn *websocket.Conn, serviceID int64) {
+	timer := time.NewTimer(0)
+	defer timer.Stop()
 	for {
-		r.mu.Lock()
-		interval := r.wsCfg.pingInterval
-		r.mu.Unlock()
-		if interval <= 0 {
-			interval = 120 * time.Second
-		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-done:
 			return
-		case <-time.After(interval):
+		case <-timer.C:
 		}
 		ping := &frame{
 			Service: int32(serviceID),
 			Method:  frameMethodControl,
 			Headers: []frameHeader{{Key: "type", Value: "ping"}},
 		}
-		if err := r.writeRawFrame(encodeFrame(ping)); err != nil {
+		if err := r.writeFrame(conn, encodeFrame(ping)); err != nil {
+			_ = conn.Close()
 			return
 		}
+		r.mu.Lock()
+		interval := r.wsCfg.pingInterval
+		r.mu.Unlock()
+		if interval <= 0 {
+			interval = 120 * time.Second
+		}
+		timer.Reset(interval)
 	}
 }
 
@@ -496,19 +574,18 @@ func (r *relay) handleControl(f *frame) {
 	r.mu.Unlock()
 }
 
-func (r *relay) writeRawFrame(b []byte) error {
+// writeFrame 向指定连接写入一帧。写操作串行化并带写超时（连接已死但内核
+// 缓冲仍可写时 WriteMessage 可能长期阻塞）。writeFrameFn 为测试注入点。
+func (r *relay) writeFrame(conn *websocket.Conn, b []byte) error {
 	if r.writeFrameFn != nil {
 		return r.writeFrameFn(b)
 	}
-	r.mu.Lock()
-	conn := r.conn
-	r.mu.Unlock()
 	if conn == nil {
 		return fmt.Errorf("连接不存在")
 	}
 	r.writeMu.Lock()
 	defer r.writeMu.Unlock()
-	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 	return conn.WriteMessage(websocket.BinaryMessage, b)
 }
 
@@ -559,8 +636,9 @@ func (r *relay) mergeFragments(f *frame) []byte {
 	return buf.Bytes()
 }
 
-// processEvent 转发一条完整事件并回 ack。
-func (r *relay) processEvent(ctx context.Context, f *frame, payload []byte) {
+// processEvent 转发一条完整事件并回 ack。ack 写回收到该事件的同一条连接，
+// 避免重连后旧事件的回包落到新连接上。
+func (r *relay) processEvent(ctx context.Context, conn *websocket.Conn, f *frame, payload []byte) {
 	started := time.Now()
 
 	var meta eventMeta
@@ -579,7 +657,7 @@ func (r *relay) processEvent(ctx context.Context, f *frame, payload []byte) {
 
 	if eventType == "app_ticket" {
 		r.log.Debug("忽略 app_ticket 事件（不转发）")
-		r.ack(f, 200, nil, started)
+		r.ack(conn, f, 200, nil, started)
 		return
 	}
 
@@ -615,7 +693,7 @@ func (r *relay) processEvent(ctx context.Context, f *frame, payload []byte) {
 			r.events.add(rec)
 		}
 		r.log.Error(fmt.Sprintf("转发事件 %s 失败 -> %s: %s", label, maskURL(r.app.TargetURL), ferr.Error()))
-		r.ack(f, 500, nil, started)
+		r.ack(conn, f, 500, nil, started)
 		return
 	}
 
@@ -640,10 +718,10 @@ func (r *relay) processEvent(ctx context.Context, f *frame, payload []byte) {
 	}
 	r.log.Info(fmt.Sprintf("已转发事件 %s -> %s (HTTP %d, %d 次尝试, %dms)",
 		label, maskURL(r.app.TargetURL), res.Status, res.Attempts, durationMs))
-	r.ack(f, 200, res.Data, started)
+	r.ack(conn, f, 200, res.Data, started)
 }
 
-func (r *relay) ack(orig *frame, code int, data []byte, started time.Time) {
+func (r *relay) ack(conn *websocket.Conn, orig *frame, code int, data []byte, started time.Time) {
 	body := struct {
 		Code int    `json:"code"`
 		Data string `json:"data,omitempty"`
@@ -667,7 +745,7 @@ func (r *relay) ack(orig *frame, code int, data []byte, started time.Time) {
 		Payload:         payload,
 		LogIDNew:        orig.LogIDNew,
 	}
-	if err := r.writeRawFrame(encodeFrame(ackFrame)); err != nil {
+	if err := r.writeFrame(conn, encodeFrame(ackFrame)); err != nil {
 		r.log.Debug(fmt.Sprintf("发送 ack 失败: %v", err))
 	}
 }

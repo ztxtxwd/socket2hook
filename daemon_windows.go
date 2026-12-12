@@ -40,6 +40,14 @@ func killPid(pid int, sig syscall.Signal) error {
 
 func registerReloadSignal(ch chan<- os.Signal) {}
 
+// sendReloadSignal Windows 无 SIGHUP；配置文件变更由监视自动热重载，无需信号。
+func sendReloadSignal(pid int) error {
+	return fmt.Errorf("当前平台不支持 SIGHUP 重载信号；直接编辑配置文件即可热重载")
+}
+
+// defaultEditorName 终端 `config edit` 未设置 EDITOR 时的默认编辑器。
+func defaultEditorName() string { return "notepad.exe" }
+
 func startDaemon(selfExe string, childArgv []string, paths statePaths) (int, error) {
 	return 0, fmt.Errorf("当前平台不支持守护进程模式，请直接运行 `socket2hook`（桌面客户端）或 `socket2hook start`（命令行常驻）")
 }

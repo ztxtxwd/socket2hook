@@ -7,6 +7,7 @@
 - **单个二进制**：Go + [MyGo](https://mygo.run) 构建的原生桌面客户端，Linux 发行包约 12.9 MB，无额外运行时依赖、无 cgo。
 - **桌面常驻**：图形界面管理应用（增删改、状态、日志），关闭窗口后退到系统托盘继续中继，可设置开机自动启动。
 - **无界面常驻**：同一二进制也支持 `start --daemon` 后台守护进程与 systemd 托管，适合服务器。
+- **完整 CLI**：不管运行的是桌面客户端还是无界面守护进程，都能在终端里增删改应用、看实时状态、重启单个连接、管配置——与界面共用同一份配置文件，秒级热生效。
 - **多应用热增删**：随时新增/删除/修改应用配置，秒级生效，无需重启整个服务；直接手动编辑配置文件同样会热重载。
 - **至少一次投递**：转发成功（目标返回 2xx）后才向飞书确认；失败退避重试，最终失败回失败码由飞书重投递。目标方应按 `header.event_id` 幂等去重。
 
@@ -25,7 +26,7 @@ go tool mygo dev
 
 # 打包发布产物（当前平台的可执行文件 + deb/rpm/tar.gz 等）
 go tool mygo build -platform linux/amd64   # 64 位 Linux
-go tool mygo build -platform darwin/arm64  # Apple Silicon
+go tool mygo build -platform darwin/universal  # macOS 通用二进制（Apple Silicon + Intel，生成 .dmg）
 go tool mygo build -platform windows/amd64 # Windows 安装包
 
 # 或者不用 MyGo 打包链、只要一个裸二进制：
@@ -55,7 +56,7 @@ go build -trimpath -ldflags "-s -w" -o socket2hook .
 
 ## 配置文件
 
-桌面客户端的配置默认保存在 `~/.socket2hook/socket2hook.config.json`（当前目录若已有 `socket2hook.config.json` 则优先使用它）。无界面模式默认读取当前目录的 `socket2hook.config.json`，也可用 `--config` 指定路径。
+桌面客户端的配置默认保存在 `~/.socket2hook/socket2hook.config.json`（当前目录若已有 `socket2hook.config.json` 则优先使用它）。无界面模式与桌面客户端共用同一解析规则，无界面模式也可用 `--config` 指定路径，家目录配置同样会被找到。
 
 ```json
 {
@@ -118,16 +119,25 @@ X-Socket2Hook-App-Id: cli_0123456789abcdef
 - 同一时间只运行一个实例，重复双击应用只会把已有窗口切到前台。若无界面守护进程已在运行，桌面客户端也会拒绝再启动一套连接。
 - 程序在后台运行时会阻止系统对不可见进程的节流（App Nap / EcoQoS），保证长连接与转发稳定。
 
-## 无界面/守护进程模式
+## 命令行（CLI）
 
-适合服务器、容器与 systemd：
+不管有没有界面，终端都能完成全部操作：界面与 CLI 改的是同一份配置文件，
+运行中实例（桌面客户端、后台守护进程或前台 `start`）都会自动监视并秒级热重载，
+输出会注明本次修改是否会对运行实例生效。退出码：`0` 成功、`1` 运行/配置错误、`2` 用法错误，
+需要脚本编排时可用 `--json`（`status`/`apps`/`config` 主要命令均支持）。
+
+### 服务生命周期
 
 ```sh
-socket2hook start --daemon --config ./socket2hook.config.json   # 后台启动
-socket2hook status        # 查看运行状态 (pid：~/.socket2hook/socket2hook.pid)
-socket2hook logs -f       # 跟随日志（~/.socket2hook/socket2hook.log）
-socket2hook restart --config ./socket2hook.config.json
-socket2hook stop
+socket2hook gui                       # 启动桌面客户端（不带参数运行二进制等价）
+socket2hook start --daemon --config ./socket2hook.config.json   # 后台启动（Unix）
+socket2hook start --config ./socket2hook.config.json            # 前台常驻（Ctrl+C 优雅退出）
+socket2hook status                    # 运行状态：pid、模式、配置、每个应用的实时连接/转发数/错误
+socket2hook status --json             # 同上，结构化输出
+socket2hook logs -f                   # 跟随日志（桌面与守护模式共用 ~/.socket2hook/socket2hook.log）
+socket2hook reload                    # 立即重载配置（向无界面实例发 SIGHUP；直接改文件也会自动热重载）
+socket2hook restart --config ./socket2hook.config.json          # 重启整个守护进程
+socket2hook stop                      # 停止运行实例 (pid：~/.socket2hook/socket2hook.pid)
 ```
 
 systemd 示例（`/etc/systemd/system/socket2hook.service`）：
@@ -146,13 +156,49 @@ Restart=on-failure
 WantedBy=multi-user.target
 ```
 
-前台运行时按 `Ctrl+C`/`SIGTERM` 优雅退出；`SIGKILL` 后 pidfile 会过期，下次 `status`/`stop` 会自动清理。向进程发送 `SIGHUP` 可立即手动重载配置文件（自动监视也会在保存后触发）。
+`SIGKILL` 后 pidfile 会过期，下次 `status`/`stop` 会自动清理；向无界面进程发送 `SIGHUP` 可立即手动重载（桌面客户端不需要信号，自动监视即生效）。
+
+### 在终端管理应用
+
+```sh
+{{SECRET_6cf7bd47}} apps list                                   # 列出应用与实时状态（永不显示密钥）
+{{SECRET_6cf7bd47}} apps add --app-id cli_xxx --app-secret xxx --target-url http://127.0.0.1:8080/hook
+echo "$FEISHU_APP_SECRET" | {{SECRET_6cf7bd47}} apps add --app-id cli_xxx --target-url http://127.0.0.1:8080/hook --app-secret-stdin   # 密钥走管道，不入 shell 历史
+{{SECRET_6cf7bd47}} apps edit cli_xxx --target-url http://127.0.0.1:9090/new --name 客服机器人   # 选择器也可用名称/app_id 前缀
+{{SECRET_6cf7bd47}} apps show cli_xxx --json
+{{SECRET_6cf7bd47}} apps restart cli_xxx                      # 重启该应用的连接（服务整体不重启）
+{{SECRET_6cf7bd47}} apps remove cli_xxx --yes                 # 删除（交互终端会确认；删光后实例继续运行待命）
+```
+
+`add/edit` 支持可选字段 `--name/--domain/--timeout-ms/--retries/--retry-delay-ms/--header K=V`（重复）；
+`edit` 另支持 `--remove-header K`、`--clear-headers`，不给 `--app-secret` 即保留原值。
+重复添加同一 `app_id` 会报错并指向 `apps edit`。删到最后一个应用时配置文件保留空列表，
+运行实例断开全部连接但继续监视文件，可随时 `apps add` 热添加回来。
+
+### 在终端管理配置
+
+```sh
+{{SECRET_6cf7bd47}} config init                               # 交互式创建配置文件（或带 --app-id/--app-secret/--target-url 一步建好）
+{{SECRET_6cf7bd47}} config validate                           # 不启动服务即可校验（含至少一个应用的要求）
+{{SECRET_6cf7bd47}} config path                               # 打印实际使用的配置文件路径
+{{SECRET_6cf7bd47}} config edit                               # 用 $EDITOR 编辑，保存后自动校验
+{{SECRET_6cf7bd47}} help apps                                 # 各命令帮助（也能用 <命令> --help）
+```
+
+运行实例会把每个应用的实时状态写到 `~/.socket2hook/socket2hook.status.json`
+（请求头凭据落盘前打码），`status`/`apps list` 据此展示；该文件缺失时自动降级为
+只展示已配置的应用。状态文件路径可用 `--statusfile`/环境变量 `SOCKET2HOOK_STATUSFILE` 指定。
+
+## 无界面/守护进程模式
+
+适合服务器、容器与 systemd：用法见上节「命令行（CLI）」的服务生命周期部分；
+前台 `start` 仍支持原有三标志方式（重复出现 `--app-id` 可叠加多个应用）与环境变量单应用方式。
 
 ## 安全注意事项
 
 - 配置文件包含 app_secret：通过界面保存时始终使用 `0600` 权限，请勿提交进版本库（仓库的 `.gitignore` 已排除它）。
 - 日志中 `target_url` 的查询串会被打码，但请求头中的自定义凭据（如 Authorization）只发往你的目标服务，不会写入日志。
-- 桌面客户端仅在本机界面操作，不对外开放任何端口。
+- 桌面客户端仅在本机界面操作，不对外开放任何端口；CLI 的状态文件（socket2hook.status.json）同样只记连接状态，请求头值落盘与输出时一律打码，`app_secret` 任何终端输出中都不会出现。
 
 ## 开发
 

@@ -13,13 +13,19 @@ func TestResolveStatePathsEnv(t *testing.T) {
 	t.Setenv("SOCKET2HOOK_STATE_DIR", stateDir)
 	t.Setenv("SOCKET2HOOK_PIDFILE", "")
 	t.Setenv("SOCKET2HOOK_LOGFILE", "")
-	p := resolveStatePaths("", "")
-	if p.Pidfile != filepath.Join(stateDir, "socket2hook.pid") || p.Logfile != filepath.Join(stateDir, "socket2hook.log") {
+	t.Setenv("SOCKET2HOOK_STATUSFILE", "")
+	p := resolveStatePaths("", "", "")
+	if p.Pidfile != filepath.Join(stateDir, "socket2hook.pid") || p.Logfile != filepath.Join(stateDir, "socket2hook.log") ||
+		p.Statusfile != filepath.Join(stateDir, "socket2hook.status.json") {
 		t.Errorf("默认路径错误: %+v", p)
 	}
-	p = resolveStatePaths("/custom/p.pid", "/custom/l.log")
-	if p.Pidfile != "/custom/p.pid" || p.Logfile != "/custom/l.log" {
-		t.Errorf("显式路径未优先: %+v", p)
+	p = resolveStatePaths("/custom/p.pid", "/custom/l.log", "")
+	if p.Pidfile != "/custom/p.pid" || p.Logfile != "/custom/l.log" || p.Statusfile != "/custom/p.status.json" {
+		t.Errorf("显式路径未优先/statusfile 未随 pidfile 推导: %+v", p)
+	}
+	p = resolveStatePaths("/custom/p.pid", "/custom/l.log", "/custom/s.json")
+	if p.Statusfile != "/custom/s.json" {
+		t.Errorf("显式 statusfile 未优先: %+v", p)
 	}
 }
 

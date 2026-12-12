@@ -190,8 +190,9 @@ func (m *relayManager) Sync(apps []appConfig) syncSummary {
 }
 
 // SyncFromFile 从配置文件重新加载并同步；文件不合法时返回错误且不改动运行状态。
+// 空应用列表合法：表示当前无应用（全部断开但进程继续监视文件等待热添加）。
 func (m *relayManager) SyncFromFile(path string) (syncSummary, options, error) {
-	apps, opts, err := loadConfigFile(path)
+	apps, opts, err := loadConfigFileMode(path, true)
 	if err != nil {
 		return syncSummary{}, defaultOptions, err
 	}

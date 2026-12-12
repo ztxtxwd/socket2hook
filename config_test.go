@@ -169,6 +169,7 @@ func TestAppFromEnv(t *testing.T) {
 
 func TestResolveStartConfigEnvAndMissing(t *testing.T) {
 	t.Chdir(t.TempDir())
+	t.Setenv("HOME", t.TempDir()) // 屏蔽真实 ~/.socket2hook 配置对“无配置”断言的影响
 	t.Setenv("FEISHU_APP_ID", "")
 	t.Setenv("FEISHU_APP_SECRET", "")
 	t.Setenv("FEISHU_TARGET_URL", "")

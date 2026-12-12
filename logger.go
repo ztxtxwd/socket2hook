@@ -14,9 +14,17 @@ import (
 // 永不打印 app_secret、自定义 header 的值或完整事件内容（verbose 除外）。
 
 type logBuffer struct {
-	mu    sync.Mutex
-	lines []string
-	cap   int
+	mu     sync.Mutex
+	lines  []string
+	cap    int
+	mirror io.Writer // 可选：桌面客户端把日志同时镜像到日志文件，使终端 `logs` 命令在 GUI 下也可用
+}
+
+// setMirror 设置日志镜像输出（nil 表示不镜像）。
+func (b *logBuffer) setMirror(w io.Writer) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.mirror = w
 }
 
 func newLogBuffer(capacity int) *logBuffer {
@@ -29,6 +37,9 @@ func (b *logBuffer) add(line string) {
 	b.lines = append(b.lines, line)
 	if len(b.lines) > b.cap {
 		b.lines = append([]string(nil), b.lines[len(b.lines)-b.cap:]...)
+	}
+	if b.mirror != nil {
+		_, _ = io.WriteString(b.mirror, line+"\n")
 	}
 }
 

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,6 +40,8 @@ type guiApp struct {
 	trayStatus *mygo.MenuItem
 	stopWatch  func()
 	stopKeep   func()
+	stopStatus func()
+	logFile    *os.File
 	tickerOnce sync.Once
 
 	appsSig    *ui.Signal[[]appSnapshot]
@@ -492,27 +493,11 @@ func (g *guiApp) openWindow() {
 	})
 }
 
-// resolveGUIConfig 确定桌面客户端的配置文件位置：
+// resolveGUIConfig 确定桌面客户端的配置文件位置（与终端 CLI 共用同一规则，见 resolveConfigPath）：
 // 环境变量 SOCKET2HOOK_CONFIG > 当前目录 socket2hook.config.json >
 // ~/.socket2hook/socket2hook.config.json；都不存在时用最后一个作为今后保存的位置。
 func resolveGUIConfig() (path string, found bool) {
-	if v := os.Getenv("SOCKET2HOOK_CONFIG"); v != "" {
-		if _, err := os.Stat(v); err == nil {
-			return v, true
-		}
-		return v, false
-	}
-	cwd, _ := os.Getwd()
-	local := filepath.Join(cwd, "socket2hook.config.json")
-	if _, err := os.Stat(local); err == nil {
-		return local, true
-	}
-	home, _ := os.UserHomeDir()
-	def := filepath.Join(home, ".socket2hook", "socket2hook.config.json")
-	if _, err := os.Stat(def); err == nil {
-		return def, true
-	}
-	return def, false
+	return resolveConfigPath("")
 }
 
 func runGUI() int {
@@ -543,7 +528,7 @@ func runGUI() int {
 	g.storePath = storePath
 	var apps []appConfig
 	if found {
-		loaded, opts, err := loadConfigFile(storePath)
+		loaded, opts, err := loadConfigFileMode(storePath, true)
 		if err != nil {
 			g.startupErr = "配置文件加载失败：" + err.Error() + "。已暂不启动任何应用；在下方修复该文件会被自动重载，或在界面中添加应用并保存（将覆盖该文件）。"
 			rootLog.Error(g.startupErr)
@@ -553,9 +538,18 @@ func runGUI() int {
 		}
 	}
 
-	paths := resolveStatePaths("", "")
+	paths := resolveStatePaths("", "", "")
 	g.manager = newRelayManager(rootLog, logBuf, events, g.opts.Verbose, nil)
 	g.manager.SetStore(storePath, g.opts)
+
+	// GUI 日志同时镜像到日志文件，使终端 `logs` 在桌面模式下也能使用
+	// （双击启动的桌面客户端没有终端输出，日志文件是唯一的终端可见日志来源）。
+	if f, err := openAppendLogFile(paths.Logfile); err == nil {
+		g.logFile = f
+		logBuf.setMirror(f)
+	} else {
+		rootLog.Warn("打开日志文件镜像失败（终端 logs 命令将不可用）: " + err.Error())
+	}
 
 	if err := claimPidfile(paths.Pidfile); err != nil {
 		g.startupErr = err.Error() + "。已暂不启动任何应用。"
@@ -563,6 +557,8 @@ func runGUI() int {
 	} else {
 		deferWatcherStop := func() { removePidfileIfOwn(paths.Pidfile, os.Getpid()) }
 		_ = deferWatcherStop
+		// 实时状态文件供终端 status/apps 读取（与无界面模式共用）。
+		g.stopStatus = startLiveStatusWriter(paths.Statusfile, "gui", storePath, g.manager.Snapshot)
 		g.manager.Sync(apps)
 		rootLog.Info(fmt.Sprintf("socket2hook v%s 启动，共 %d 个应用", appVersion, len(apps)))
 		if found && g.startupErr == "" {
@@ -599,6 +595,12 @@ func runGUI() int {
 	mygo.App.OnQuit(func() {
 		if g.stopWatch != nil {
 			g.stopWatch()
+		}
+		if g.stopStatus != nil {
+			g.stopStatus()
+		}
+		if g.logFile != nil {
+			_ = g.logFile.Close()
 		}
 		if g.stopKeep != nil {
 			g.stopKeep()

@@ -221,8 +221,17 @@ func strconvQuote(s string) string {
 }
 
 // normalizeRawApps 校验一组 rawApp 并检查 app_id 不重复。
+// allowEmpty 时空列表合法（表示“当前无应用”：GUI/守护进程可运行并等待热添加），
+// 严格模式（start 启动校验）仍要求至少一个应用。
 func normalizeRawApps(raws []rawApp, base options) ([]appConfig, error) {
+	return normalizeRawAppsMode(raws, base, false)
+}
+
+func normalizeRawAppsMode(raws []rawApp, base options, allowEmpty bool) ([]appConfig, error) {
 	if len(raws) == 0 {
+		if allowEmpty {
+			return []appConfig{}, nil
+		}
 		return nil, configErr("至少需要配置一个应用（apps 为空）")
 	}
 	apps := make([]appConfig, 0, len(raws))
@@ -241,9 +250,13 @@ func normalizeRawApps(raws []rawApp, base options) ([]appConfig, error) {
 	return apps, nil
 }
 
-// normalizeConfigJSON 把任意合法形态的配置 JSON 归一化。
+// normalizeConfigJSON 把任意合法形态的配置 JSON 归一化（严格：至少一个应用）。
 // 形态：{"apps":[...], 全局选项...} | [...] | 单个应用对象。
 func normalizeConfigJSON(data []byte) ([]appConfig, options, error) {
+	return normalizeConfigJSONMode(data, false)
+}
+
+func normalizeConfigJSONMode(data []byte, allowEmpty bool) ([]appConfig, options, error) {
 	opts := defaultOptions
 
 	var top any
@@ -257,7 +270,7 @@ func normalizeConfigJSON(data []byte) ([]appConfig, options, error) {
 		if err := json.Unmarshal(data, &raws); err != nil {
 			return nil, opts, configErr("apps 解析失败: %v", err)
 		}
-		apps, err := normalizeRawApps(raws, opts)
+		apps, err := normalizeRawAppsMode(raws, opts, allowEmpty)
 		return apps, opts, err
 	case map[string]any:
 		if appsRaw, ok := v["apps"]; ok {
@@ -295,27 +308,64 @@ func normalizeConfigJSON(data []byte) ([]appConfig, options, error) {
 			if doc.Verbose != nil {
 				opts.Verbose = *doc.Verbose
 			}
-			apps, err := normalizeRawApps(doc.Apps, opts)
+			apps, err := normalizeRawAppsMode(doc.Apps, opts, allowEmpty)
 			return apps, opts, err
 		}
 		var raw rawApp
 		if err := json.Unmarshal(data, &raw); err != nil {
 			return nil, opts, configErr("应用配置解析失败: %v", err)
 		}
-		apps, err := normalizeRawApps([]rawApp{raw}, opts)
+		apps, err := normalizeRawAppsMode([]rawApp{raw}, opts, allowEmpty)
 		return apps, opts, err
 	default:
 		return nil, opts, configErr("配置文件顶层应为对象或数组")
 	}
 }
 
-// loadConfigFile 读取并校验配置文件；错误信息带路径、不含文件内容。
+// resolveConfigPath 统一确定配置文件的默认位置（GUI 与 CLI 共用，保证
+// “不管有没有界面”看到的是同一份配置）：
+// explicit 非空 > 环境变量 SOCKET2HOOK_CONFIG >
+// 当前目录 socket2hook.config.json（存在时） >
+// ~/.socket2hook/socket2hook.config.json（存在时）。
+// 都不存在时返回最后一个路径作为今后创建/保存的位置，exists=false。
+func resolveConfigPath(explicit string) (path string, exists bool) {
+	if explicit != "" {
+		if _, err := os.Stat(explicit); err == nil {
+			return explicit, true
+		}
+		return explicit, false
+	}
+	if v := os.Getenv("SOCKET2HOOK_CONFIG"); v != "" {
+		if _, err := os.Stat(v); err == nil {
+			return v, true
+		}
+		return v, false
+	}
+	cwd, _ := os.Getwd()
+	local := filepath.Join(cwd, "socket2hook.config.json")
+	if _, err := os.Stat(local); err == nil {
+		return local, true
+	}
+	home, _ := os.UserHomeDir()
+	def := filepath.Join(home, ".socket2hook", "socket2hook.config.json")
+	if _, err := os.Stat(def); err == nil {
+		return def, true
+	}
+	return def, false
+}
+
+// loadConfigFile 读取并校验配置文件（严格模式：至少一个应用）；错误信息带路径、不含文件内容。
 func loadConfigFile(path string) ([]appConfig, options, error) {
+	return loadConfigFileMode(path, false)
+}
+
+// loadConfigFileMode 读取配置文件；allowEmpty 时空应用列表合法（热重载/CLI 管理用）。
+func loadConfigFileMode(path string, allowEmpty bool) ([]appConfig, options, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, defaultOptions, configErr("无法读取配置文件 %s: %v", path, err)
 	}
-	apps, opts, err := normalizeConfigJSON(data)
+	apps, opts, err := normalizeConfigJSONMode(data, allowEmpty)
 	if err != nil {
 		if ce, ok := err.(*configError); ok {
 			return nil, opts, configErr("%s: %s", path, ce.msg)

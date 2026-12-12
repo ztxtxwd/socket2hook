@@ -16,6 +16,8 @@ func run(argv []string) int {
 	}
 
 	switch argv[0] {
+	case "gui", "ui":
+		return runGUICommand(argv[1:])
 	case "start":
 		return runStartCmd(argv[1:])
 	case "stop":
@@ -26,8 +28,21 @@ func run(argv []string) int {
 		return runRestart(argv[1:])
 	case "logs":
 		return runLogs(argv[1:])
+	case "reload":
+		return runReload(argv[1:])
+	case "apps", "app":
+		return runApps(argv[1:])
+	case "config":
+		return runConfig(argv[1:])
+	case "validate", "check":
+		// 顶层别名，等同 `config validate`。
+		return runConfigValidate(argv[1:], os.Stdin)
+	case "help":
+		return runHelpCommand(argv[1:])
+	case "version":
+		return runVersionCommand(argv[1:])
 	case "--help", "-h":
-		fmt.Println(usageText)
+		fmt.Fprint(os.Stdout, usageText+"\n")
 		return 0
 	case "--version", "-V":
 		fmt.Println(appVersion)

@@ -33,6 +33,15 @@ func registerReloadSignal(ch chan<- os.Signal) {
 	signal.Notify(ch, syscall.SIGHUP)
 }
 
+// sendReloadSignal 向进程发送 SIGHUP 请求重载配置（仅无界面模式注册了处理器；
+// 调用方须先确认目标不是桌面客户端 GUI——GUI 靠配置文件监视热重载，不应发信号）。
+func sendReloadSignal(pid int) error {
+	return killPid(pid, syscall.SIGHUP)
+}
+
+// defaultEditorName 终端 `config edit` 未设置 EDITOR 时的默认编辑器。
+func defaultEditorName() string { return "vi" }
+
 // startDaemon 把自身以守护进程方式拉起：新会话、输出重定向到日志文件，
 // 并等待子进程通过 fd=3 回报就绪（配置合法且连接流程已启动）。
 func startDaemon(selfExe string, childArgv []string, paths statePaths) (int, error) {

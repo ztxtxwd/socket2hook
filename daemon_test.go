@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 // 守护进程生命周期集成测试：构建真实二进制，
@@ -78,7 +79,7 @@ func TestDaemonLifecycle(t *testing.T) {
 	// 无论测试如何收尾都要停掉子进程
 	defer func() { _, _ = run("stop", "--pidfile", pidfile, "--logfile", logfile) }()
 
-	waitFor(t, "status 显示运行中", func() bool {
+	waitForTimeout(t, "status 显示运行中", 15*time.Second, func() bool {
 		o, c := run("status", "--pidfile", pidfile, "--logfile", logfile)
 		return c == 0 && strings.Contains(o, "运行中")
 	})
@@ -86,7 +87,7 @@ func TestDaemonLifecycle(t *testing.T) {
 	// 热重载：编辑配置文件新增第二个应用，日志应出现同步记录且进程不重启（pid 不变）
 	pidBefore, _, _ := readPidfile(pidfile)
 	writeCfg(true)
-	waitFor(t, "日志出现新增应用同步记录", func() bool {
+	waitForTimeout(t, "日志出现新增应用同步记录", 15*time.Second, func() bool {
 		data, err := os.ReadFile(logfile)
 		return err == nil && strings.Contains(string(data), "新增")
 	})
@@ -95,11 +96,48 @@ func TestDaemonLifecycle(t *testing.T) {
 		t.Errorf("热重载不应重启进程: pid %d -> %d", pidBefore, pidAfter)
 	}
 
+	// 终端 CLI（不管有没有界面都可用）：list 不泄漏密钥、status --json 实时状态。
+	out, code = run("apps", "list", "--config", configPath, "--pidfile", pidfile, "--logfile", logfile)
+	if code != 0 || !strings.Contains(out, "cli_fedcba9876543210") {
+		t.Fatalf("apps list 失败 code=%d out=%s", code, out)
+	}
+	if strings.Contains(out, "testsecret") || strings.Contains(out, "testsecret2") {
+		t.Fatalf("apps list 泄漏了 app_secret: %s", out)
+	}
+	out, code = run("status", "--json", "--pidfile", pidfile, "--logfile", logfile)
+	if code != 0 || !strings.Contains(out, `"running": true`) || !strings.Contains(out, "cli_0123456789abcdef") {
+		t.Fatalf("status --json 失败 code=%d out=%s", code, out)
+	}
+
+	// apps restart：经配置文件切换重启单个应用连接，进程 pid 不变。
+	out, code = run("apps", "restart", "cli_0123456789abcdef", "--config", configPath, "--pidfile", pidfile, "--logfile", logfile)
+	if code != 0 {
+		t.Fatalf("apps restart 失败 code=%d out=%s", code, out)
+	}
+	// 热重载经 1s 轮询+防抖触发，日志断言给足时间避免负载下误报超时。
+	waitForTimeout(t, "日志出现单应用重启的移除/新增记录", 15*time.Second, func() bool {
+		data, err := os.ReadFile(logfile)
+		return err == nil && strings.Contains(string(data), "移除 cli_0123456789abcdef") && strings.Contains(string(data), "新增 cli_0123456789abcdef")
+	})
+	if pidNow, _, _ := readPidfile(pidfile); pidNow != pidAfter {
+		t.Errorf("apps restart 不应重启进程: pid %d -> %d", pidAfter, pidNow)
+	}
+
+	// apps remove：删除第二个应用后经热重载断开，进程不退出。
+	out, code = run("apps", "remove", "cli_fedcba9876543210", "--yes", "--config", configPath, "--pidfile", pidfile, "--logfile", logfile)
+	if code != 0 {
+		t.Fatalf("apps remove 失败 code=%d out=%s", code, out)
+	}
+	waitForTimeout(t, "日志出现移除记录", 15*time.Second, func() bool {
+		data, err := os.ReadFile(logfile)
+		return err == nil && strings.Contains(string(data), "移除 cli_fedcba9876543210")
+	})
+
 	out, code = run("stop", "--pidfile", pidfile, "--logfile", logfile)
 	if code != 0 {
 		t.Fatalf("stop 失败 code=%d out=%s", code, out)
 	}
-	waitFor(t, "status 显示未运行", func() bool {
+	waitForTimeout(t, "status 显示未运行", 15*time.Second, func() bool {
 		_, c := run("status", "--pidfile", pidfile, "--logfile", logfile)
 		return c == 1
 	})

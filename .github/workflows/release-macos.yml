@@ -1,0 +1,53 @@
+name: Release macOS
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-macos-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Test
+        run: go test ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      # darwin/universal：一个通用二进制同时覆盖 Apple Silicon 与 Intel；
+      # 在 macOS runner 上还会生成 socket2hook-<version>.dmg（签名/镜像需要 macOS 主机）。
+      - name: Build macOS app (MyGo)
+        run: go tool mygo build -platform darwin/universal
+
+      - name: List build output
+        run: ls -laR build
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-universal
+          path: build/darwin-universal/**
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/darwin-universal/*.dmg
+          generate_release_notes: true

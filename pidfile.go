@@ -15,12 +15,13 @@ import (
 // SOCKET2HOOK_LOGFILE 显式指定（优先级：命令行 > 环境变量 > 默认）。
 
 type statePaths struct {
-	StateDir string
-	Pidfile  string
-	Logfile  string
+	StateDir   string
+	Pidfile    string
+	Logfile    string
+	Statusfile string
 }
 
-func resolveStatePaths(pidfileOpt, logfileOpt string) statePaths {
+func resolveStatePaths(pidfileOpt, logfileOpt, statusfileOpt string) statePaths {
 	stateDir := os.Getenv("SOCKET2HOOK_STATE_DIR")
 	if stateDir == "" {
 		home, _ := os.UserHomeDir()
@@ -28,7 +29,19 @@ func resolveStatePaths(pidfileOpt, logfileOpt string) statePaths {
 	}
 	pidfile := firstNonEmpty(pidfileOpt, os.Getenv("SOCKET2HOOK_PIDFILE"), filepath.Join(stateDir, "socket2hook.pid"))
 	logfile := firstNonEmpty(logfileOpt, os.Getenv("SOCKET2HOOK_LOGFILE"), filepath.Join(stateDir, "socket2hook.log"))
-	return statePaths{StateDir: stateDir, Pidfile: pidfile, Logfile: logfile}
+	statusfile := statusfileOpt
+	if statusfile == "" {
+		statusfile = os.Getenv("SOCKET2HOOK_STATUSFILE")
+	}
+	if statusfile == "" {
+		// 默认与 pidfile 同目录：socket2hook.pid -> socket2hook.status.json
+		if strings.HasSuffix(pidfile, ".pid") {
+			statusfile = strings.TrimSuffix(pidfile, ".pid") + ".status.json"
+		} else {
+			statusfile = pidfile + ".status.json"
+		}
+	}
+	return statePaths{StateDir: stateDir, Pidfile: pidfile, Logfile: logfile, Statusfile: statusfile}
 }
 
 func firstNonEmpty(vals ...string) string {
@@ -75,6 +88,14 @@ func writePidfile(path string, pid int, exe string) error {
 		content += exe + "\n"
 	}
 	return os.WriteFile(path, []byte(content), 0o644)
+}
+
+// openAppendLogFile 以追加模式打开日志文件（供 GUI 日志镜像与守护进程输出共用）。
+func openAppendLogFile(path string) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, err
+	}
+	return os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 }
 
 // removePidfileIfOwn 仅当 pidfile 内容仍是自己的 pid 时删除它。

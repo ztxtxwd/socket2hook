@@ -408,7 +408,10 @@ func runStart(args startArgs, rawArgv []string) int {
 	paths := resolveStatePaths(args.PidfileOpt, args.LogfileOpt, args.StatusfileOpt)
 
 	if args.Daemon && os.Getenv("SOCKET2HOOK_DAEMON_CHILD") == "" {
-		return launchDaemonAndReport(args, filterDaemonFlags(rawArgv))
+		// 子进程必须带显式 start 子命令：rawArgv 已去掉 "start"，若其余标志也为空，
+		// 裸执行会走桌面客户端入口，在无显示环境下启动失败。
+		childArgv := append([]string{"start"}, filterDaemonFlags(rawArgv)...)
+		return launchDaemonAndReport(args, childArgv)
 	}
 
 	apps, opts, configPath, err := resolveStartConfig(args)
@@ -863,7 +866,8 @@ func runRestart(argv []string) int {
 		}
 		fmt.Println(report)
 	}
-	childArgv := filterDaemonFlags(argv)
+	// 同 runStart：显式带上 start 子命令，避免参数被过滤为空后子进程误入 GUI 模式。
+	childArgv := append([]string{"start"}, filterDaemonFlags(argv)...)
 	if !args.Daemon {
 		childArgv = append(childArgv, "--daemon")
 	}

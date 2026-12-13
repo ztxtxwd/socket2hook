@@ -145,3 +145,80 @@ func TestDaemonLifecycle(t *testing.T) {
 		t.Errorf("stop 后进程 %d 仍存活", pidAfter)
 	}
 }
+
+// 回归测试：`start --daemon` 不带任何其他参数时，守护子进程也必须进入无界面模式。
+// 曾经子进程的 argv 被过滤为空，裸执行落到桌面客户端入口，在无显示环境下启动失败。
+func TestDaemonStartWithoutExtraFlags(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("守护进程模式仅 Unix（Windows 用 GUI 或前台模式常驻）")
+	}
+	if testing.Short() {
+		t.Skip("short 模式跳过")
+	}
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("无 go 工具链")
+	}
+
+	tmp := t.TempDir()
+	bin := filepath.Join(tmp, "relay-daemon")
+	build := exec.Command(goBin, "build", "-o", bin, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("构建失败: %v\n%s", err, out)
+	}
+
+	discovery := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		// internal_error：可重试，子进程保持重连中而存活。
+		_, _ = w.Write([]byte(`{"code":1000040343,"msg":"internal error"}`))
+	}))
+	defer discovery.Close()
+
+	configPath := filepath.Join(tmp, "socket2hook.config.json")
+	content := `{"apps":[{"app_id":"cli_0123456789abcdef","app_secret":"testsecret","target_url":"http://127.0.0.1:9/hook"}]}`
+	if err := os.WriteFile(configPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 配置走当前目录（cmd.Dir=tmp），状态文件用环境变量指到临时目录。
+	env := append(os.Environ(),
+		"SOCKET2HOOK_FEISHU_ENDPOINT="+discovery.URL,
+		"SOCKET2HOOK_STATE_DIR="+filepath.Join(tmp, "state"),
+	)
+	run := func(args ...string) (string, int) {
+		cmd := exec.Command(bin, args...)
+		cmd.Dir = tmp
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		code := 0
+		if err != nil {
+			if ee, ok := err.(*exec.ExitError); ok {
+				code = ee.ExitCode()
+			} else {
+				t.Fatalf("执行 %v 失败: %v\n%s", args, err, out)
+			}
+		}
+		return string(out), code
+	}
+
+	// 关键点：除 --daemon 外不传任何参数。
+	out, code := run("start", "--daemon")
+	if code != 0 || !strings.Contains(out, "已在后台启动") {
+		t.Fatalf("daemon 启动失败 code=%d out=%s", code, out)
+	}
+	defer func() { _, _ = run("stop") }()
+
+	waitForTimeout(t, "status 显示运行中", 15*time.Second, func() bool {
+		o, c := run("status")
+		return c == 0 && strings.Contains(o, "运行中")
+	})
+
+	out, code = run("stop")
+	if code != 0 {
+		t.Fatalf("stop 失败 code=%d out=%s", code, out)
+	}
+	waitForTimeout(t, "status 显示未运行", 15*time.Second, func() bool {
+		_, c := run("status")
+		return c == 1
+	})
+}

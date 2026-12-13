@@ -89,7 +89,9 @@ func TestDaemonLifecycle(t *testing.T) {
 	writeCfg(true)
 	waitForTimeout(t, "日志出现新增应用同步记录", 15*time.Second, func() bool {
 		data, err := os.ReadFile(logfile)
-		return err == nil && strings.Contains(string(data), "新增")
+		// 必须等到第二个应用真正同步完成：启动日志里已有第一个应用的“新增”，
+		// 只匹配“新增”会提前放行，导致随后的 apps restart 与本次热重载竞争。
+		return err == nil && strings.Contains(string(data), "新增 cli_fedcba9876543210")
 	})
 	pidAfter, _, _ := readPidfile(pidfile)
 	if pidBefore != pidAfter {
@@ -115,10 +117,28 @@ func TestDaemonLifecycle(t *testing.T) {
 		t.Fatalf("apps restart 失败 code=%d out=%s", code, out)
 	}
 	// 热重载经 1s 轮询+防抖触发，日志断言给足时间避免负载下误报超时。
-	waitForTimeout(t, "日志出现单应用重启的移除/新增记录", 15*time.Second, func() bool {
-		data, err := os.ReadFile(logfile)
-		return err == nil && strings.Contains(string(data), "移除 cli_0123456789abcdef") && strings.Contains(string(data), "新增 cli_0123456789abcdef")
-	})
+	{
+		deadline := time.Now().Add(15 * time.Second)
+		var last string
+		ok := false
+		for time.Now().Before(deadline) {
+			if data, err := os.ReadFile(logfile); err == nil {
+				last = string(data)
+				if strings.Contains(last, "移除 cli_0123456789abcdef") && strings.Contains(last, "新增 cli_0123456789abcdef") {
+					ok = true
+					break
+				}
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if !ok {
+			lines := strings.Split(strings.TrimRight(last, "\n"), "\n")
+			if len(lines) > 40 {
+				lines = lines[len(lines)-40:]
+			}
+			t.Fatalf("日志出现单应用重启的移除/新增记录: 超时\n--- 日志末尾 ---\n%s", strings.Join(lines, "\n"))
+		}
+	}
 	if pidNow, _, _ := readPidfile(pidfile); pidNow != pidAfter {
 		t.Errorf("apps restart 不应重启进程: pid %d -> %d", pidAfter, pidNow)
 	}

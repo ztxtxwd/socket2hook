@@ -11,6 +11,8 @@ func stateLabel(state string) string {
 		return "重连中"
 	case relayStateFailed:
 		return "已终止"
+	case relayStateDisconnected:
+		return "已断开"
 	default:
 		return "已停止"
 	}

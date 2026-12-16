@@ -119,6 +119,41 @@ func TestLoadAndWriteConfigFile(t *testing.T) {
 	}
 }
 
+func TestDisabledFieldParseAndPersist(t *testing.T) {
+	doc := `[{"app_id":"cli_0123456789abcdef","app_secret":"s3cr3t","target_url":"http://127.0.0.1:8080/hook","disabled":true}]`
+	apps, _, err := normalizeConfigJSON([]byte(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !apps[0].Disabled {
+		t.Errorf("disabled=true 未解析: %+v", apps[0])
+	}
+	path := filepath.Join(t.TempDir(), "cfg.json")
+	if err := writeConfigFile(path, apps, defaultOptions); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"disabled": true`) {
+		t.Errorf("落盘应包含 disabled: true: %s", data)
+	}
+	loaded, _, err := loadConfigFile(path)
+	if err != nil || !loaded[0].Disabled || loaded[0].canonical() != apps[0].canonical() {
+		t.Errorf("disabled 写回后不一致: %+v err=%v", loaded, err)
+	}
+	// 默认 false 不写入配置。
+	apps[0].Disabled = false
+	if err := writeConfigFile(path, apps, defaultOptions); err != nil {
+		t.Fatal(err)
+	}
+	data, _ = os.ReadFile(path)
+	if strings.Contains(string(data), `"disabled"`) {
+		t.Errorf("disabled=false 不应落盘: %s", data)
+	}
+}
+
 func TestAppsFromFlagSequence(t *testing.T) {
 	seq := []flagKV{
 		{Key: "app-id", Value: "cli_0123456789abcdef"},

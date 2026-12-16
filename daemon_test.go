@@ -143,6 +143,31 @@ func TestDaemonLifecycle(t *testing.T) {
 		t.Errorf("apps restart 不应重启进程: pid %d -> %d", pidAfter, pidNow)
 	}
 
+	// apps disconnect / connect：经配置文件热重载断开与恢复连接，进程 pid 不变。
+	out, code = run("apps", "disconnect", "cli_0123456789abcdef", "--config", configPath, "--pidfile", pidfile, "--logfile", logfile)
+	if code != 0 {
+		t.Fatalf("apps disconnect 失败 code=%d out=%s", code, out)
+	}
+	waitForTimeout(t, "日志出现断开记录", 15*time.Second, func() bool {
+		data, err := os.ReadFile(logfile)
+		return err == nil && strings.Contains(string(data), "断开 cli_0123456789abcdef")
+	})
+	waitForTimeout(t, "status --json 显示已断开", 15*time.Second, func() bool {
+		o, c := run("status", "--json", "--pidfile", pidfile, "--logfile", logfile)
+		return c == 0 && strings.Contains(o, `"state": "disconnected"`)
+	})
+	out, code = run("apps", "connect", "cli_0123456789abcdef", "--config", configPath, "--pidfile", pidfile, "--logfile", logfile)
+	if code != 0 {
+		t.Fatalf("apps connect 失败 code=%d out=%s", code, out)
+	}
+	waitForTimeout(t, "日志出现连接记录", 15*time.Second, func() bool {
+		data, err := os.ReadFile(logfile)
+		return err == nil && strings.Contains(string(data), "连接 cli_0123456789abcdef")
+	})
+	if pidNow, _, _ := readPidfile(pidfile); pidNow != pidAfter {
+		t.Errorf("断开/连接不应重启进程: pid %d -> %d", pidAfter, pidNow)
+	}
+
 	// apps remove：删除第二个应用后经热重载断开，进程不退出。
 	out, code = run("apps", "remove", "cli_fedcba9876543210", "--yes", "--config", configPath, "--pidfile", pidfile, "--logfile", logfile)
 	if code != 0 {

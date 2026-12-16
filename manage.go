@@ -37,11 +37,14 @@ const appsUsageText = `用法: socket2hook apps [list] [--config <path>] [--pidf
       socket2hook apps remove <app_id|名称> [...] [--config <path>] [--yes] [--json]
       socket2hook apps show <app_id|名称> [--config <path>] [--json]
       socket2hook apps restart <app_id|名称> [--config <path>]
+      socket2hook apps disconnect <app_id|名称> [...] | --all [--config <path>] [--json]
+      socket2hook apps connect <app_id|名称> [...] | --all [--config <path>] [--json]
 
 说明：
   选择器可用 app_id、名称（精确）或唯一命中的 app_id 前缀。
-  修改在输出中注明运行实例是否会热重载；删到最后一个应用时配置文件保留
-  空列表，运行中实例断开全部连接但继续运行并监视文件。
+  disconnect 断开指定应用的长连接但保留其配置（配置中 disabled=true），
+  connect 重新建立连接；修改在输出中注明运行实例是否会热重载。
+  删到最后一个应用时配置文件保留空列表，运行中实例断开全部连接但继续运行并监视文件。
   密钥：列表/详情永不显示 app_secret。推荐用管道避免进入 shell 历史：
     echo "$FEISHU_SECRET" | socket2hook apps add --app-id cli_xxx --target-url http://127.0.0.1:8080/hook --app-secret-stdin`
 
@@ -455,6 +458,7 @@ func buildEditedApp(existing appConfig, edits appEdit, base options) (appConfig,
 	if edits.RetryDelayMs != nil {
 		retryDelay = *edits.RetryDelayMs
 	}
+	disabled := existing.Disabled
 	return validateApp(rawApp{
 		AppID:        &id,
 		AppSecret:    &secret,
@@ -465,6 +469,7 @@ func buildEditedApp(existing appConfig, edits appEdit, base options) (appConfig,
 		TimeoutMs:    &timeout,
 		Retries:      &retries,
 		RetryDelayMs: &retryDelay,
+		Disabled:     &disabled,
 	}, 0, base)
 }
 
@@ -490,6 +495,9 @@ func describeAppChanges(before, after appConfig) []string {
 	}
 	if before.RetryDelayMs != after.RetryDelayMs {
 		out = append(out, fmt.Sprintf("retry_delay_ms: %d -> %d", before.RetryDelayMs, after.RetryDelayMs))
+	}
+	if before.Disabled != after.Disabled {
+		out = append(out, fmt.Sprintf("disabled: %v -> %v", before.Disabled, after.Disabled))
 	}
 	if !headersEqual(before.Headers, after.Headers) {
 		keys := make([]string, 0, len(after.Headers))
@@ -596,6 +604,7 @@ type appView struct {
 	RetryDelayMs    int               `json:"retry_delay_ms"`
 	Headers         map[string]string `json:"headers,omitempty"`
 	HasSecret       bool              `json:"has_secret"`
+	Disabled        bool              `json:"disabled,omitempty"`
 	Live            bool              `json:"live"`
 	State           string            `json:"state"`
 	StateLabel      string            `json:"state_label"`
@@ -628,8 +637,13 @@ func viewFromApp(a appConfig, snap *appSnapshot) appView {
 		RetryDelayMs: a.RetryDelayMs,
 		Headers:      redactedHeaderKeys(a.Headers),
 		HasSecret:    a.AppSecret != "",
+		Disabled:     a.Disabled,
 		State:        "configured",
 		StateLabel:   "已配置",
+	}
+	if a.Disabled && snap == nil {
+		v.State = relayStateDisconnected
+		v.StateLabel = stateLabel(relayStateDisconnected)
 	}
 	applySnapshotToView(&v, snap)
 	return v
@@ -655,6 +669,9 @@ func applySnapshotToView(v *appView, sn *appSnapshot) {
 		return
 	}
 	v.Live = true
+	if sn.Disabled {
+		v.Disabled = true
+	}
 	v.State = sn.State
 	v.StateLabel = stateLabel(sn.State)
 	v.ConnectedAt = sn.ConnectedAt
@@ -830,6 +847,10 @@ func runAppsWithIO(argv []string, stdin io.Reader) int {
 		return runAppsShow(argv[1:], stdin)
 	case "restart":
 		return runAppsRestart(argv[1:], stdin)
+	case "disconnect", "pause", "disable", "off":
+		return runAppsSetDisabled(argv[1:], stdin, true)
+	case "connect", "resume", "enable", "on":
+		return runAppsSetDisabled(argv[1:], stdin, false)
 	case "--help", "-h", "help":
 		fmt.Fprint(os.Stdout, appsUsageText+"\n")
 		return 0
@@ -994,6 +1015,8 @@ func runAppsShow(argv []string, _ io.Reader) int {
 		if view.LastEventAt != nil {
 			fmt.Printf("最近事件: %s %s\n", view.LastEventAt.Format("2006-01-02 15:04:05"), view.LastEventType)
 		}
+	} else if view.Disabled {
+		fmt.Println("状态: 已断开（配置中 disabled=true，不建立长连接）")
 	} else {
 		fmt.Println("状态: 已配置（无运行中实例的实时状态）")
 	}
@@ -1251,6 +1274,9 @@ func restartCLIAppLive(paths statePaths, cfgPath, selector string, timeout time.
 		return err
 	}
 	orig := deepCopyApp(cfg.Apps[idx])
+	if orig.Disabled {
+		return configErr("应用 %s (%s) 当前已断开（disabled=true），不会建立长连接；如需恢复请用 `socket2hook apps connect %s`", orig.Name, orig.AppID, orig.AppID)
+	}
 	pid := info.PID
 	waitPresent := func(want bool) bool {
 		deadline := time.Now().Add(timeout)
@@ -1327,6 +1353,125 @@ func runAppsRestart(argv []string, _ io.Reader) int {
 	if mf.getBool("json") {
 		_ = printJSON(map[string]any{"action": "restart", "selector": sel, "config_path": cfgPath})
 	}
+	return 0
+}
+
+// setCLIAppsDisabledAt 把指定应用（或全部应用）的 disabled 状态写回配置文件。
+// 选择器全部解析成功才写入；已是目标状态的应用不重复写入，changed 仅含实际变更的应用。
+func setCLIAppsDisabledAt(path string, selectors []string, all bool, disabled bool) (changed []appConfig, cfg managedConfig, err error) {
+	cfg, err = loadManagedConfigAt(path)
+	if err != nil {
+		return nil, cfg, err
+	}
+	if all && len(selectors) > 0 {
+		return nil, cfg, &usageError{msg: "不能同时指定 --all 与应用选择器"}
+	}
+	if !all && len(selectors) == 0 {
+		return nil, cfg, &usageError{msg: "缺少应用选择器（app_id 或名称），可用 `socket2hook apps list` 查看"}
+	}
+	targetIDs := map[string]bool{}
+	if !all {
+		for _, sel := range selectors {
+			idx, ferr := findCLIAppIndex(cfg.Apps, sel)
+			if ferr != nil {
+				return nil, cfg, ferr
+			}
+			targetIDs[cfg.Apps[idx].AppID] = true
+		}
+	}
+	next := append([]appConfig(nil), cfg.Apps...)
+	for i := range next {
+		if !all && !targetIDs[next[i].AppID] {
+			continue
+		}
+		if next[i].Disabled == disabled {
+			continue
+		}
+		next[i] = deepCopyApp(next[i])
+		next[i].Disabled = disabled
+		changed = append(changed, deepCopyApp(next[i]))
+	}
+	if len(changed) == 0 {
+		return nil, cfg, nil
+	}
+	if serr := saveManagedApps(path, next, cfg.Opts); serr != nil {
+		return nil, cfg, fmt.Errorf("写入配置文件失败: %w", serr)
+	}
+	cfg.Apps = next
+	cfg.Exists = true
+	return changed, cfg, nil
+}
+
+func runAppsSetDisabled(argv []string, _ io.Reader, disabled bool) int {
+	if hasAnyHelp(argv) {
+		fmt.Fprint(os.Stdout, appsUsageText+"\n")
+		return 0
+	}
+	mf, err := parseAppsFlags(argv, []string{"app-id"}, []string{"all"})
+	if err != nil {
+		return manageErr(err, appsUsageText)
+	}
+	all := mf.getBool("all")
+	selectors := append([]string(nil), mf.args...)
+	if v, ok := mf.get("app-id"); ok {
+		selectors = append(selectors, v)
+	}
+	action := "connect"
+	verb := "连接"
+	if disabled {
+		action = "disconnect"
+		verb = "断开"
+	}
+	if all && len(selectors) > 0 {
+		return manageErr(&usageError{msg: "不能同时指定 --all 与应用选择器"}, appsUsageText)
+	}
+	if !all && len(selectors) == 0 {
+		return manageErr(&usageError{msg: fmt.Sprintf("缺少应用选择器（app_id 或名称）；也可用 --all 对所有应用执行%s", verb)}, appsUsageText)
+	}
+	ctx, err := loadManageContext(mf)
+	if err != nil {
+		return manageErr(err, appsUsageText)
+	}
+	changed, afterCfg, err := setCLIAppsDisabledAt(ctx.ConfigPath, selectors, all, disabled)
+	if err != nil {
+		return manageErr(err, appsUsageText)
+	}
+	if mf.getBool("json") {
+		views := make([]appView, 0, len(changed))
+		for _, a := range changed {
+			views = append(views, viewFromApp(a, nil))
+		}
+		payload := map[string]any{
+			"action": action, "config_path": ctx.ConfigPath, "running": ctx.Info.Running,
+			"apps": views, "note": hotReloadNote(ctx.Info, ctx.ConfigPath),
+		}
+		if all {
+			payload["all"] = true
+		}
+		_ = printJSON(payload)
+		return 0
+	}
+	if len(changed) == 0 {
+		if len(ctx.Cfg.Apps) == 0 {
+			fmt.Println("配置中没有应用，无需操作")
+			return 0
+		}
+		if disabled {
+			fmt.Println("所选应用都已处于断开状态（未写文件）")
+		} else {
+			fmt.Println("所选应用都已处于启用状态（未写文件）")
+		}
+		return 0
+	}
+	for _, a := range changed {
+		if disabled {
+			fmt.Printf("已断开应用 %s (%s)（保留配置，不再建立长连接）\n", a.Name, a.AppID)
+		} else {
+			fmt.Printf("已连接应用 %s (%s)（将重新建立长连接）\n", a.Name, a.AppID)
+		}
+	}
+	fmt.Printf("配置文件: %s（共 %d 个应用）\n", ctx.ConfigPath, len(afterCfg.Apps))
+	fmt.Println(hotReloadNote(ctx.Info, ctx.ConfigPath))
 	return 0
 }
 

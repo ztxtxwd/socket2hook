@@ -45,6 +45,8 @@ type appConfig struct {
 	TimeoutMs    int               `json:"timeout_ms"`
 	Retries      int               `json:"retries"`
 	RetryDelayMs int               `json:"retry_delay_ms"`
+	// Disabled 为 true 时保留配置但不建立长连接（界面/CLI 的「断开连接」）。
+	Disabled bool `json:"disabled,omitempty"`
 }
 
 // canonicalKey 用于比较两个归一化配置是否等价（map 键序由 encoding/json 排序，稳定）。
@@ -64,6 +66,7 @@ type rawApp struct {
 	TimeoutMs    *int              `json:"timeout_ms"`
 	Retries      *int              `json:"retries"`
 	RetryDelayMs *int              `json:"retry_delay_ms"`
+	Disabled     *bool             `json:"disabled"`
 }
 
 var appIDPattern = regexp.MustCompile(`^cli_[0-9a-fA-F]{16}$`)
@@ -122,6 +125,9 @@ func validateApp(raw rawApp, index int, base options) (appConfig, error) {
 		}
 		if raw.RetryDelayMs != nil {
 			present = append(present, "retry_delay_ms")
+		}
+		if raw.Disabled != nil {
+			present = append(present, "disabled")
 		}
 		return appConfig{}, configErr("%s 缺少必填字段 %s（已有字段: %s；必填字段为 app_id、app_secret、target_url）",
 			label, strings.Join(missing, ", "), orNone(present))
@@ -188,6 +194,11 @@ func validateApp(raw rawApp, index int, base options) (appConfig, error) {
 	}
 	_ = retries
 
+	disabled := false
+	if raw.Disabled != nil {
+		disabled = *raw.Disabled
+	}
+
 	return appConfig{
 		AppID:        appID,
 		AppSecret:    secret,
@@ -198,6 +209,7 @@ func validateApp(raw rawApp, index int, base options) (appConfig, error) {
 		TimeoutMs:    timeoutMs,
 		Retries:      retries,
 		RetryDelayMs: retryDelay,
+		Disabled:     disabled,
 	}, nil
 }
 
@@ -387,6 +399,7 @@ type persistApp struct {
 	TimeoutMs    int               `json:"timeout_ms,omitempty"`
 	Retries      *int              `json:"retries,omitempty"`
 	RetryDelayMs int               `json:"retry_delay_ms,omitempty"`
+	Disabled     bool              `json:"disabled,omitempty"`
 }
 
 type persistDoc struct {
@@ -422,6 +435,9 @@ func toPersistApp(a appConfig) persistApp {
 	}
 	if a.RetryDelayMs != defaultOptions.RetryDelayMs {
 		p.RetryDelayMs = a.RetryDelayMs
+	}
+	if a.Disabled {
+		p.Disabled = true
 	}
 	return p
 }

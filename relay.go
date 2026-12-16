@@ -42,6 +42,7 @@ const relayStateConnected = "connected"
 const relayStateReconnecting = "reconnecting"
 const relayStateFailed = "failed"
 const relayStateStopped = "stopped"
+const relayStateDisconnected = "disconnected"
 
 const (
 	// writeTimeout 单次 WebSocket 写（ping/ack）的期限：连接已死但内核缓冲

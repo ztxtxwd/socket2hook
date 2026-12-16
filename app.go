@@ -24,8 +24,8 @@ import (
 //go:embed resources/icon.png
 var appIconPNG []byte
 
-// 桌面客户端（MyGo 原生 UI）：窗口里管理全部飞书应用——增删改、重启连接、
-// 查看连接状态与运行日志；配置自动保存在配置文件中，手动编辑该文件也会热重载。
+// 桌面客户端（MyGo 原生 UI）：窗口里管理全部飞书应用——增删改、断开/连接、
+// 重启连接、查看连接状态与运行日志；配置自动保存在配置文件中，手动编辑该文件也会热重载。
 // 关闭窗口只是隐藏到托盘，应用继续在后台中继；从托盘菜单或点击图标可重新打开。
 
 type appDraft struct {
@@ -67,6 +67,8 @@ func stateColor(state string) s.Color {
 		return s.RGBA(217, 119, 6, 1)
 	case relayStateFailed:
 		return s.RGBA(220, 38, 38, 1)
+	case relayStateDisconnected:
+		return s.Palette.TextMuted
 	default:
 		return s.Palette.TextMuted
 	}
@@ -113,16 +115,22 @@ func (g *guiApp) toast(msg string) {
 func (g *guiApp) summaryText() string {
 	snaps := g.appsSig.Get()
 	connected := 0
+	disconnected := 0
 	failed := 0
 	for _, sn := range snaps {
 		switch sn.State {
 		case relayStateConnected:
 			connected++
+		case relayStateDisconnected:
+			disconnected++
 		case relayStateFailed:
 			failed++
 		}
 	}
 	out := fmt.Sprintf("%d 个应用 · %d 已连接", len(snaps), connected)
+	if disconnected > 0 {
+		out += fmt.Sprintf(" · %d 已断开", disconnected)
+	}
 	if failed > 0 {
 		out += fmt.Sprintf(" · %d 已终止", failed)
 	}
@@ -248,12 +256,31 @@ func (g *guiApp) view() {
 						}
 						ui.Row().Style(s.Gap(10)).Children(func() {
 							ui.PrimaryButton("编辑").OnClick(func() { g.openEditor(sn.AppID) })
-							ui.Button("重启连接").OnClick(func() {
-								if g.manager.Restart(sn.AppID) {
+							if sn.State == relayStateDisconnected {
+								ui.PrimaryButton("连接").OnClick(func() {
+									if _, err := g.manager.SetDisabled(sn.AppID, false, true); err != nil {
+										g.toast("连接失败: " + err.Error())
+										return
+									}
 									g.refresh()
-									g.toast("已重启 " + sn.Name + " 的连接")
-								}
-							})
+									g.toast("已连接 " + sn.Name)
+								})
+							} else {
+								ui.Button("断开连接").OnClick(func() {
+									if _, err := g.manager.SetDisabled(sn.AppID, true, true); err != nil {
+										g.toast("断开失败: " + err.Error())
+										return
+									}
+									g.refresh()
+									g.toast("已断开 " + sn.Name + " 的连接")
+								})
+								ui.Button("重启连接").OnClick(func() {
+									if g.manager.Restart(sn.AppID) {
+										g.refresh()
+										g.toast("已重启 " + sn.Name + " 的连接")
+									}
+								})
+							}
 							ui.Button("删除").OnClick(func() { g.confirmDelete(*sn) })
 						})
 					})
@@ -397,6 +424,11 @@ func (g *guiApp) editDialog(d *appDraft, panel ui.Element) {
 		nameVal := name.Peek()
 		targetVal := target.Peek()
 		domainVal := domain.Peek()
+		disabledVal := false
+		if !isNew {
+			// 编辑不应改变该应用当前的断开/连接状态。
+			disabledVal = d.existing.Disabled
+		}
 		raw := rawApp{
 			AppID:        &idVal,
 			AppSecret:    &secretVal,
@@ -406,6 +438,7 @@ func (g *guiApp) editDialog(d *appDraft, panel ui.Element) {
 			TimeoutMs:    timeoutPtr,
 			Retries:      retriesPtr,
 			RetryDelayMs: nil,
+			Disabled:     &disabledVal,
 		}
 		if strings.TrimSpace(nameVal) != "" {
 			raw.Name = &nameVal

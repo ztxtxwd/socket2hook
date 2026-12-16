@@ -19,13 +19,20 @@ type managerEntry struct {
 	app    appConfig
 	relay  relayHandle
 	failed bool
+	// pausedStats 保留断开连接前的累计转发等统计，供界面在“已断开”状态继续展示。
+	pausedStats relayStats
+	// gen 标记当前 relay 实例，避免已关闭连接的异步 onFatal 回调误伤重连后的新连接。
+	gen int
 }
 
 type syncSummary struct {
-	Added     []string
-	Removed   []string
-	Restarted []string
-	Kept      []string
+	Added        []string
+	Removed      []string
+	Restarted    []string
+	Kept         []string
+	Disconnected []string
+	Connected    []string
+	Updated      []string
 }
 
 func (s syncSummary) describe() string {
@@ -35,6 +42,15 @@ func (s syncSummary) describe() string {
 	}
 	if len(s.Removed) > 0 {
 		parts = append(parts, fmt.Sprintf("移除 %v", s.Removed))
+	}
+	if len(s.Disconnected) > 0 {
+		parts = append(parts, fmt.Sprintf("断开 %v", s.Disconnected))
+	}
+	if len(s.Connected) > 0 {
+		parts = append(parts, fmt.Sprintf("连接 %v", s.Connected))
+	}
+	if len(s.Updated) > 0 {
+		parts = append(parts, fmt.Sprintf("更新（保持断开） %v", s.Updated))
 	}
 	if len(s.Restarted) > 0 {
 		parts = append(parts, fmt.Sprintf("重启 %v", s.Restarted))
@@ -98,17 +114,46 @@ func (m *relayManager) appLogger(app appConfig) *logger {
 
 func (m *relayManager) startEntry(app appConfig) *managerEntry {
 	entry := &managerEntry{app: deepCopyApp(app)}
+	m.entries[app.AppID] = entry
+	m.order = append(m.order, app.AppID)
+	if app.Disabled {
+		entry.pausedStats = relayStats{State: relayStateDisconnected}
+		return entry
+	}
+	m.launchEntryRelay(entry)
+	return entry
+}
+
+// launchEntryRelay 为已登记的 entry 创建并启动一条新连接（调用方持有 m.mu）。
+func (m *relayManager) launchEntryRelay(entry *managerEntry) {
+	entry.gen++
+	gen := entry.gen
 	// onFatal 异步处理：relay 的运行 goroutine 不应阻塞在管理器锁上
 	// （Sync/Close 持锁调用 relay.Close() 等待其退出时可能互等。）
 	onFatal := func(_ string, _ error) {
-		go m.handleFatalEntry(entry)
+		go m.handleFatalEntry(entry, gen)
 	}
-	relay := m.factory(deepCopyApp(app), m.appLogger(app), m.events, m.verbose, m.httpClient, onFatal)
+	relay := m.factory(deepCopyApp(entry.app), m.appLogger(entry.app), m.events, m.verbose, m.httpClient, onFatal)
 	entry.relay = relay
-	m.entries[app.AppID] = entry
-	m.order = append(m.order, app.AppID)
 	relay.Start()
-	return entry
+}
+
+// pauseEntry 关闭连接但保留 entry（应用配置仍在，状态显示“已断开”）。
+func (m *relayManager) pauseEntry(entry *managerEntry) {
+	if entry.relay != nil {
+		st := entry.relay.Stats()
+		entry.relay.Close()
+		entry.relay = nil
+		entry.pausedStats = relayStats{
+			State:           relayStateDisconnected,
+			EventsForwarded: st.EventsForwarded,
+			LastEventAt:     st.LastEventAt,
+			LastEventType:   st.LastEventType,
+		}
+	} else {
+		entry.pausedStats.State = relayStateDisconnected
+	}
+	entry.failed = false
 }
 
 func (m *relayManager) removeEntry(appID string, closeRelay bool) {
@@ -128,19 +173,19 @@ func (m *relayManager) removeEntry(appID string, closeRelay bool) {
 	}
 }
 
-// handleFatalEntry 仅当终止的连接仍是当前连接时才标记失败，
-// 并在全部应用均终止时触发 onAllFailed。
-func (m *relayManager) handleFatalEntry(entry *managerEntry) {
+// handleFatalEntry 仅当终止的连接仍是当前连接（且应用未断开）时才标记失败，
+// 并在全部应用均终止（含被手动断开的应用不视为终止）时触发 onAllFailed。
+func (m *relayManager) handleFatalEntry(entry *managerEntry, gen int) {
 	m.mu.Lock()
 	current, ok := m.entries[entry.app.AppID]
-	if !ok || current != entry {
+	if !ok || current != entry || entry.gen != gen || entry.app.Disabled {
 		m.mu.Unlock()
 		return
 	}
 	entry.failed = true
-	allFailed := len(m.entries) > 0
+	allFailed := true
 	for _, e := range m.entries {
-		if !e.failed {
+		if e.app.Disabled || !e.failed {
 			allFailed = false
 			break
 		}
@@ -173,17 +218,42 @@ func (m *relayManager) Sync(apps []appConfig) syncSummary {
 
 	for _, a := range apps {
 		existing, ok := m.entries[a.AppID]
-		if ok && !existing.failed && existing.app.canonical() == a.canonical() {
-			summary.Kept = append(summary.Kept, a.AppID)
+		if !ok {
+			m.startEntry(a)
+			summary.Added = append(summary.Added, a.AppID)
 			continue
 		}
-		if ok {
+		wasDisabled := existing.app.Disabled
+		sameConfig := existing.app.canonical() == a.canonical()
+		switch {
+		case wasDisabled && a.Disabled:
+			// 保持断开：仅更新配置（如名称/目标地址），不建立连接。
+			if sameConfig {
+				summary.Kept = append(summary.Kept, a.AppID)
+			} else {
+				existing.app = deepCopyApp(a)
+				summary.Updated = append(summary.Updated, a.AppID)
+			}
+		case wasDisabled && !a.Disabled:
+			// 从“已断开”恢复连接。
+			existing.app = deepCopyApp(a)
+			existing.failed = false
+			existing.pausedStats = relayStats{}
+			m.launchEntryRelay(existing)
+			summary.Connected = append(summary.Connected, a.AppID)
+		case !wasDisabled && a.Disabled:
+			// 主动断开：关闭当前连接但保留应用条目与配置。
+			existing.app = deepCopyApp(a)
+			m.pauseEntry(existing)
+			summary.Disconnected = append(summary.Disconnected, a.AppID)
+		default:
+			if !existing.failed && sameConfig {
+				summary.Kept = append(summary.Kept, a.AppID)
+				continue
+			}
 			m.removeEntry(a.AppID, true)
 			m.startEntry(a)
 			summary.Restarted = append(summary.Restarted, a.AppID)
-		} else {
-			m.startEntry(a)
-			summary.Added = append(summary.Added, a.AppID)
 		}
 	}
 	return summary
@@ -293,11 +363,11 @@ func (m *relayManager) Remove(appID string, persistIt bool) bool {
 	return true
 }
 
-// Restart 强制重启指定应用的连接。
+// Restart 强制重启指定应用的连接；应用处于“已断开”状态时不重启并返回 false。
 func (m *relayManager) Restart(appID string) bool {
 	m.mu.Lock()
 	entry, ok := m.entries[appID]
-	if !ok {
+	if !ok || entry.app.Disabled {
 		m.mu.Unlock()
 		return false
 	}
@@ -306,6 +376,28 @@ func (m *relayManager) Restart(appID string) bool {
 	m.startEntry(app)
 	m.mu.Unlock()
 	return true
+}
+
+// SetDisabled 断开（disabled=true）或重新连接（disabled=false）指定应用，
+// 保留其配置不变；persistIt 为 true 时同步写回配置文件。
+// 应用不存在时返回 (false, nil)。
+func (m *relayManager) SetDisabled(appID string, disabled bool, persistIt bool) (bool, error) {
+	m.mu.Lock()
+	entry, ok := m.entries[appID]
+	if !ok {
+		m.mu.Unlock()
+		return false, nil
+	}
+	app := deepCopyApp(entry.app)
+	m.mu.Unlock()
+	if app.Disabled == disabled {
+		return true, nil
+	}
+	app.Disabled = disabled
+	if _, err := m.Upsert(app, persistIt); err != nil {
+		return true, err
+	}
+	return true, nil
 }
 
 func (m *relayManager) CloseAll() {
@@ -327,6 +419,7 @@ type appSnapshot struct {
 	Domain          string            `json:"domain"`
 	Headers         map[string]string `json:"headers,omitempty"`
 	HasSecret       bool              `json:"has_secret"`
+	Disabled        bool              `json:"disabled,omitempty"`
 	State           string            `json:"state"`
 	ConnectedAt     *time.Time        `json:"connected_at,omitempty"`
 	LastError       string            `json:"last_error,omitempty"`
@@ -350,12 +443,22 @@ func (m *relayManager) Snapshot() []appSnapshot {
 			TargetURL: e.app.TargetURL,
 			Domain:    e.app.Domain,
 			HasSecret: e.app.AppSecret != "",
+			Disabled:  e.app.Disabled,
 			State:     relayStateStopped,
 		}
 		if len(e.app.Headers) > 0 {
 			snap.Headers = e.app.Headers
 		}
-		if e.relay != nil {
+		if e.app.Disabled {
+			st := e.pausedStats
+			snap.State = relayStateDisconnected
+			snap.EventsForwarded = st.EventsForwarded
+			snap.LastEventType = st.LastEventType
+			if !st.LastEventAt.IsZero() {
+				t := st.LastEventAt
+				snap.LastEventAt = &t
+			}
+		} else if e.relay != nil {
 			st := e.relay.Stats()
 			snap.State = st.State
 			snap.LastError = st.LastError

@@ -182,6 +182,67 @@ func TestAppViewNeverLeaksSecretOrHeaderValues(t *testing.T) {
 	}
 }
 
+func TestCLISetDisabledAndEditPreserves(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "socket2hook.config.json")
+	a := testAppConfig("cli_0123456789abcdef", "s", "http://127.0.0.1:1/a")
+	a.Name = "客服"
+	b := testAppConfig("cli_fedcba9876543210", "s", "http://127.0.0.1:2/b")
+	if _, err := addCLIAppAt(path, a); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := addCLIAppAt(path, b); err != nil {
+		t.Fatal(err)
+	}
+
+	changed, cfg, err := setCLIAppsDisabledAt(path, []string{"客服"}, false, true)
+	if err != nil || len(changed) != 1 || !changed[0].Disabled || changed[0].AppID != a.AppID {
+		t.Fatalf("单应用断开失败: changed=%+v cfg=%+v err=%v", changed, cfg, err)
+	}
+	if changed, _, err = setCLIAppsDisabledAt(path, []string{a.AppID}, false, true); err != nil || len(changed) != 0 {
+		t.Fatalf("重复断开应无变化: %+v err=%v", changed, err)
+	}
+	// 编辑其他字段不应清除已断开状态。
+	newTarget := "http://127.0.0.1:9/new"
+	_, after, _, _, err := editCLIAppAt(path, a.AppID, appEdit{TargetURL: &newTarget})
+	if err != nil || !after.Disabled {
+		t.Fatalf("edit 应保留 disabled 状态: after=%+v err=%v", after, err)
+	}
+	// --all 断开：只变更尚未断开的应用。
+	changed, _, err = setCLIAppsDisabledAt(path, nil, true, true)
+	if err != nil || len(changed) != 1 || changed[0].AppID != b.AppID {
+		t.Fatalf("--all 断开应只变更 b: %+v err=%v", changed, err)
+	}
+	mc, err := loadManagedConfigAt(path)
+	if err != nil || len(mc.Apps) != 2 || !mc.Apps[0].Disabled || !mc.Apps[1].Disabled {
+		t.Fatalf("磁盘配置应全部标记 disabled: %+v err=%v", mc.Apps, err)
+	}
+	// 含无效选择器时整体报错且不改动配置。
+	if changed, _, err = setCLIAppsDisabledAt(path, []string{a.AppID, "cli_9999999999999999"}, false, false); err == nil || len(changed) != 0 {
+		t.Fatalf("含无效选择器应报错且不修改: changed=%+v err=%v", changed, err)
+	}
+	mc2, _ := loadManagedConfigAt(path)
+	if !mc2.Apps[0].Disabled || !mc2.Apps[1].Disabled {
+		t.Errorf("报错后配置不应被修改: %+v", mc2.Apps)
+	}
+	// --all 恢复。
+	changed, _, err = setCLIAppsDisabledAt(path, nil, true, false)
+	if err != nil || len(changed) != 2 {
+		t.Fatalf("--all 恢复失败: %+v err=%v", changed, err)
+	}
+	if _, _, err = setCLIAppsDisabledAt(path, []string{a.AppID}, true, false); err == nil {
+		t.Error("--all 与选择器同时指定应报错")
+	}
+	if _, _, err = setCLIAppsDisabledAt(path, nil, false, true); err == nil {
+		t.Error("缺少选择器应报错")
+	}
+	// 未运行实例时，断开应用的视图也应显示已断开。
+	view := viewFromApp(mc2.Apps[0], nil)
+	if view.State != relayStateDisconnected || view.StateLabel != "已断开" || !view.Disabled {
+		t.Errorf("未运行实例的断开应用视图错误: %+v", view)
+	}
+}
+
 func TestSyncFromFileEmptyAppsDisconnectsAll(t *testing.T) {
 	m, created := newFakeManager(nil)
 	a := testAppConfig("cli_0123456789abcdef", "s", "http://127.0.0.1:1/a")

@@ -53,6 +53,10 @@ const usageText = `socket2hook — 飞书 WebSocket 长连接 → Webhook 中继
   socket2hook apps remove <app_id|名称> [...] [--yes] [--config <path>]
   socket2hook apps show <app_id|名称> [--json]
   socket2hook apps restart <app_id|名称>  重启运行中实例的该应用连接（经配置文件热重载完成）
+  socket2hook apps disconnect <app_id|名称> [...] | --all [--config <path>] [--json]
+                                            断开连接但保留配置（不再建立长连接）
+  socket2hook apps connect <app_id|名称> [...] | --all [--config <path>] [--json]
+                                            重新连接已断开的应用
   socket2hook config init [--config <path>] [--app-id .. --app-secret .. --target-url ..] [--force]
                                              创建配置文件（不带标志时交互式询问）
   socket2hook config validate [--config <path>] [--json]
@@ -525,7 +529,8 @@ func runStart(args startArgs, rawArgv []string) int {
 }
 
 func logSyncSummary(log *logger, m *relayManager, s syncSummary, initial bool) {
-	if len(s.Added) == 0 && len(s.Removed) == 0 && len(s.Restarted) == 0 {
+	if len(s.Added) == 0 && len(s.Removed) == 0 && len(s.Restarted) == 0 &&
+		len(s.Disconnected) == 0 && len(s.Connected) == 0 && len(s.Updated) == 0 {
 		return
 	}
 	names := map[string]string{}
@@ -551,6 +556,15 @@ func logSyncSummary(log *logger, m *relayManager, s syncSummary, initial bool) {
 	}
 	if len(s.Removed) > 0 {
 		parts = append(parts, "移除 "+joinNames(s.Removed))
+	}
+	if len(s.Disconnected) > 0 {
+		parts = append(parts, "断开 "+joinNames(s.Disconnected))
+	}
+	if len(s.Connected) > 0 {
+		parts = append(parts, "连接 "+joinNames(s.Connected))
+	}
+	if len(s.Updated) > 0 {
+		parts = append(parts, "更新（保持断开） "+joinNames(s.Updated))
 	}
 	if len(s.Restarted) > 0 {
 		parts = append(parts, "重启 "+joinNames(s.Restarted))

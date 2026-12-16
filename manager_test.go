@@ -224,6 +224,149 @@ func TestManagerRestart(t *testing.T) {
 	m.CloseAll()
 }
 
+func TestManagerDisconnectAndConnect(t *testing.T) {
+	allFailed := false
+	m, created := newFakeManager(func() { allFailed = true })
+	path := filepath.Join(t.TempDir(), "socket2hook.config.json")
+	m.SetStore(path, defaultOptions)
+	a := app("cli_000000000000000a", "http://127.0.0.1:1/a")
+	m.Sync([]appConfig{a})
+	if len(*created) != 1 || !(*created)[0].started {
+		t.Fatalf("初始应启动 1 条连接: created=%d", len(*created))
+	}
+	(*created)[0].stats.EventsForwarded = 3
+	(*created)[0].stats.LastEventType = "im.message.receive_v1"
+
+	found, err := m.SetDisabled(a.AppID, true, true)
+	if err != nil || !found {
+		t.Fatalf("SetDisabled(true) 失败: found=%v err=%v", found, err)
+	}
+	if !(*created)[0].closed {
+		t.Error("断开连接应关闭 relay")
+	}
+	apps := m.Apps()
+	if len(apps) != 1 || !apps[0].Disabled {
+		t.Fatalf("断开后配置应保留并标记 disabled: %+v", apps)
+	}
+	snaps := m.Snapshot()
+	if len(snaps) != 1 || snaps[0].State != relayStateDisconnected || !snaps[0].Disabled {
+		t.Fatalf("断开后快照状态错误: %+v", snaps)
+	}
+	if snaps[0].EventsForwarded != 3 || snaps[0].LastEventType != "im.message.receive_v1" {
+		t.Errorf("断开后应保留累计转发统计，实际 %+v", snaps[0])
+	}
+	if data, err := os.ReadFile(path); err != nil || !strings.Contains(string(data), `"disabled": true`) {
+		t.Errorf("配置文件应写入 disabled=true: %s err=%v", data, err)
+	}
+
+	// 旧连接迟到的终止回调不应把已断开的条目标记为失败或触发全部终止。
+	(*created)[0].fail(errTest)
+	time.Sleep(100 * time.Millisecond)
+	if allFailed {
+		t.Error("已断开的连接不应触发全部终止")
+	}
+	if snaps := m.Snapshot(); snaps[0].State != relayStateDisconnected || snaps[0].LastError != "" {
+		t.Errorf("断开后不应受旧连接回调影响: %+v", snaps[0])
+	}
+
+	// 相同配置再次同步（如外部重写配置文件）应保持断开且不新建连接。
+	summary := m.Sync(m.Apps())
+	if len(summary.Kept) != 1 || len(summary.Disconnected) != 0 || len(*created) != 1 {
+		t.Errorf("已断开应用再次同步应保持不变: %+v created=%d", summary, len(*created))
+	}
+
+	// 重新连接：建立新连接并清除 disabled。
+	found, err = m.SetDisabled(a.AppID, false, true)
+	if err != nil || !found {
+		t.Fatalf("SetDisabled(false) 失败: found=%v err=%v", found, err)
+	}
+	if len(*created) != 2 || !(*created)[1].started {
+		t.Fatalf("连接后应启动新 relay: created=%d", len(*created))
+	}
+	if m.Apps()[0].Disabled {
+		t.Error("重新连接后配置不应再标记 disabled")
+	}
+	if snaps := m.Snapshot(); snaps[0].State != relayStateConnected || snaps[0].Disabled {
+		t.Errorf("重新连接后快照状态错误: %+v", snaps[0])
+	}
+	if data, _ := os.ReadFile(path); strings.Contains(string(data), `"disabled": true`) {
+		t.Errorf("重新连接后配置不应保留 disabled: %s", data)
+	}
+	if found, err := m.SetDisabled("cli_ffffffffffffffff", true, true); found || err != nil {
+		t.Errorf("不存在的应用应返回 (false, nil): found=%v err=%v", found, err)
+	}
+	m.CloseAll()
+}
+
+func TestManagerSyncDisabledTransitions(t *testing.T) {
+	m, created := newFakeManager(nil)
+	a := app("cli_000000000000000a", "http://127.0.0.1:1/a")
+	disabled := a
+	disabled.Disabled = true
+
+	// 初始即断开：保留条目可见，但不创建连接。
+	s := m.Sync([]appConfig{disabled})
+	if len(s.Added) != 1 || len(*created) != 0 {
+		t.Fatalf("初始断开不应创建连接: %+v created=%d", s, len(*created))
+	}
+	if snaps := m.Snapshot(); len(snaps) != 1 || snaps[0].State != relayStateDisconnected {
+		t.Fatalf("初始断开快照错误: %+v", snaps)
+	}
+	if m.Restart(a.AppID) {
+		t.Error("已断开的应用 Restart 应返回 false")
+	}
+
+	// 断开状态下改配置：保持断开，仅更新配置。
+	renamed := disabled
+	renamed.Name = "新名字"
+	s = m.Sync([]appConfig{renamed})
+	if len(s.Updated) != 1 || len(*created) != 0 {
+		t.Fatalf("断开状态更新配置应保持断开: %+v created=%d", s, len(*created))
+	}
+	if snaps := m.Snapshot(); snaps[0].Name != "新名字" || snaps[0].State != relayStateDisconnected {
+		t.Fatalf("更新后的快照错误: %+v", snaps[0])
+	}
+
+	// 配置改为启用：建立连接。
+	enabled := a
+	enabled.Name = "新名字"
+	s = m.Sync([]appConfig{enabled})
+	if len(s.Connected) != 1 || len(*created) != 1 || !(*created)[0].started {
+		t.Fatalf("启用应建立连接: %+v created=%d", s, len(*created))
+	}
+	if snaps := m.Snapshot(); snaps[0].State != relayStateConnected {
+		t.Fatalf("启用后快照错误: %+v", snaps[0])
+	}
+
+	// 运行中改为断开：关闭现有连接但保留条目。
+	s = m.Sync([]appConfig{disabled})
+	if len(s.Disconnected) != 1 || !(*created)[0].closed || len(m.Apps()) != 1 {
+		t.Fatalf("断开应关闭连接并保留条目: %+v closed=%v apps=%d", s, (*created)[0].closed, len(m.Apps()))
+	}
+	if snaps := m.Snapshot(); snaps[0].State != relayStateDisconnected {
+		t.Fatalf("断开后快照错误: %+v", snaps[0])
+	}
+	m.CloseAll()
+}
+
+func TestManagerDisabledEntryPreventsAllFailed(t *testing.T) {
+	allFailed := false
+	m, created := newFakeManager(func() { allFailed = true })
+	a := app("cli_000000000000000a", "http://127.0.0.1:1/a")
+	a.Disabled = true
+	b := app("cli_000000000000000b", "http://127.0.0.1:2/b")
+	m.Sync([]appConfig{a, b})
+	if len(*created) != 1 {
+		t.Fatalf("仅启用的应用应创建连接，实际 %d", len(*created))
+	}
+	(*created)[0].fail(errTest)
+	time.Sleep(100 * time.Millisecond)
+	if allFailed {
+		t.Error("存在手动断开的应用时不应触发全部终止")
+	}
+	m.CloseAll()
+}
+
 func TestManagerSnapshotHidesSecret(t *testing.T) {
 	m, _ := newFakeManager(nil)
 	a := app("cli_000000000000000a", "http://127.0.0.1:1/a")

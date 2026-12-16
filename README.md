@@ -83,6 +83,7 @@ go build -trimpath -ldflags "-s -w" -o socket2hook .
 | `timeout_ms` | 10000 | 单次转发超时（毫秒） |
 | `retries` | 2 | 失败重试次数（指数退避：1s、2s、4s…上限 30s） |
 | `retry_delay_ms` | 1000 | 首次重试等待（毫秒） |
+| `disabled` | false | 为 `true` 时保留配置但不建立长连接（界面「断开连接」或 CLI `apps disconnect` 会置为 `true`） |
 
 顶层对象还可写全局默认项 `verbose`、`timeout_ms`、`retries`、`retry_delay_ms`（应用级字段优先）。顶层写成数组或单个应用对象同样合法。
 
@@ -116,8 +117,9 @@ X-Socket2Hook-App-Id: cli_0123456789abcdef
 
 ## 桌面客户端
 
-- 窗口中可查看每个应用的连接状态（已连接/连接中/重连中/已终止）、连接时间、累计转发次数与最近错误，底部有运行日志。
+- 窗口中可查看每个应用的连接状态（已连接/连接中/重连中/已终止/已断开）、连接时间、累计转发次数与最近错误，底部有运行日志。
 - 点「编辑」修改任意字段（App Secret 留空表示不修改），点「删除」会先确认；保存即写回配置文件。
+- 点「断开连接」会关闭该应用的长连接但保留配置（写入 `disabled: true`，已断开的连接不再自动重连），按钮变为「连接」，点一下即可恢复；「重启连接」仅在连接未断开时可用。
 - **关闭窗口不会退出程序**：它会隐藏到系统托盘，程序继续在后台中继。托盘菜单可以「打开 socket2hook」「添加应用」、查看连接状态汇总、开关「开机自动启动」与真正退出。
 - 同一时间只运行一个实例，重复双击应用只会把已有窗口切到前台。若无界面守护进程已在运行，桌面客户端也会拒绝再启动一套连接。
 - 程序在后台运行时会阻止系统对不可见进程的节流（App Nap / EcoQoS），保证长连接与转发稳定。
@@ -187,11 +189,16 @@ echo "$FEISHU_APP_SECRET" | {{SECRET_6cf7bd47}} apps add --app-id cli_xxx --targ
 {{SECRET_6cf7bd47}} apps edit cli_xxx --target-url http://127.0.0.1:9090/new --name 客服机器人   # 选择器也可用名称/app_id 前缀
 {{SECRET_6cf7bd47}} apps show cli_xxx --json
 {{SECRET_6cf7bd47}} apps restart cli_xxx                      # 重启该应用的连接（服务整体不重启）
+{{SECRET_6cf7bd47}} apps disconnect cli_xxx                   # 断开该应用的长连接但保留配置（也可 --all 断开全部）
+{{SECRET_6cf7bd47}} apps connect cli_xxx                      # 重新连接已断开的应用（也可 --all 恢复全部）
 {{SECRET_6cf7bd47}} apps remove cli_xxx --yes                 # 删除（交互终端会确认；删光后实例继续运行待命）
 ```
 
 `add/edit` 支持可选字段 `--name/--domain/--timeout-ms/--retries/--retry-delay-ms/--header K=V`（重复）；
 `edit` 另支持 `--remove-header K`、`--clear-headers`，不给 `--app-secret` 即保留原值。
+`disconnect` 与 `connect` 通过修改配置文件中的 `disabled` 字段生效（与界面共用同一热重载通道），
+运行中实例会在数秒内断开/重连该应用；服务未运行时设置也会持久化，下次启动按该状态执行。
+`apps restart` 只重启启用中的应用，对已断开的应用会提示改用 `apps connect`。
 重复添加同一 `app_id` 会报错并指向 `apps edit`。删到最后一个应用时配置文件保留空列表，
 运行实例断开全部连接但继续监视文件，可随时 `apps add` 热添加回来。
 

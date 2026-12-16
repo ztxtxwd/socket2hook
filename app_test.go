@@ -67,6 +67,49 @@ func TestGUIEmptyStateAndAddDialogValidation(t *testing.T) {
 	}
 }
 
+func TestGUIDisconnectAndConnect(t *testing.T) {
+	m, created := newFakeManager(nil)
+	a := app("cli_0123456789abcdef", "http://127.0.0.1:1/a")
+	a.Name = "客服机器人"
+	m.Sync([]appConfig{a})
+	g := newTestGUI(t, m)
+
+	tt := ui.NewTester(g.view, 1040, 700)
+	if err := tt.Click("客服机器人"); err != nil {
+		t.Fatalf("选中应用失败: %v（文本: %q）", err, tt.Texts())
+	}
+	tt.Frame()
+	if !tt.HasText("断开连接") {
+		t.Fatalf("应显示断开连接按钮，文本: %q", tt.Texts())
+	}
+	if err := tt.Click("断开连接"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if apps := m.Apps(); len(apps) != 1 || !apps[0].Disabled {
+		t.Fatalf("点击断开连接后应用应标记 disabled: %+v", apps)
+	}
+	if len(*created) != 1 || !(*created)[0].closed {
+		t.Fatalf("点击断开连接后连接应关闭: created=%d", len(*created))
+	}
+	if !tt.HasText("已断开") {
+		t.Errorf("界面应显示已断开，文本: %q", tt.Texts())
+	}
+	if err := tt.Click("连接"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if apps := m.Apps(); len(apps) != 1 || apps[0].Disabled {
+		t.Fatalf("点击连接后应清除 disabled: %+v", apps)
+	}
+	if len(*created) != 2 || !(*created)[1].started {
+		t.Fatalf("点击连接后应启动新连接: created=%d", len(*created))
+	}
+	if !tt.HasText("已连接") {
+		t.Errorf("界面应显示已连接，文本: %q", tt.Texts())
+	}
+}
+
 func TestGUIAddAppFlow(t *testing.T) {
 	m, created := newFakeManager(nil)
 	g := newTestGUI(t, m)
